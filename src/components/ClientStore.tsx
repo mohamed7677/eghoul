@@ -26,6 +26,7 @@ import { motion, AnimatePresence } from "motion/react";
 import { MENU_ITEMS, EXTRA_OPTIONS, DEFAULT_CATEGORIES } from "../data";
 import { MenuItem, ExtraOption, CartItem, Order, Category, ProductVariant } from "../types";
 import { audioSynth } from "../utils/audio";
+import { ApiError, apiPost, apiRequest, errorMessage } from "../utils/api";
 import WolfLogo from "./WolfLogo";
 import HorrorSmokeOverlay from "./HorrorSmokeOverlay";
 import HorrorCountdownTimer from "./HorrorCountdownTimer";
@@ -217,6 +218,9 @@ export default function ClientStore({
   // Notification / Toast
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" | "info" } | null>(null);
 
+  // Catalog loading failure (the menu shown would otherwise be silently stale)
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+
   const handleCartClick = () => {
     // Scroll to the checkout section smoothly
     const element = document.getElementById("checkout-section");
@@ -230,8 +234,7 @@ export default function ClientStore({
   // Load configuration, history, and catalog on mount
   useEffect(() => {
     // Get apps script settings
-    fetch("/api/settings")
-      .then(res => res.json())
+    apiRequest<{ googleAppsScriptUrl?: string }>("/api/settings")
       .then(data => {
         if (data.googleAppsScriptUrl) {
           setAppsScriptUrl(data.googleAppsScriptUrl);
@@ -245,17 +248,19 @@ export default function ClientStore({
 
   const fetchCatalog = () => {
     Promise.all([
-      fetch("/api/menu").then(res => res.json()),
-      fetch("/api/categories").then(res => res.json()),
-      fetch("/api/extras").then(res => res.json())
+      apiRequest<MenuItem[]>("/api/menu"),
+      apiRequest<Category[]>("/api/categories"),
+      apiRequest<ExtraOption[]>("/api/extras")
     ])
       .then(([menuData, catData, extData]) => {
         if (Array.isArray(menuData)) setDynamicMenu(menuData);
         if (Array.isArray(catData)) setDynamicCategories(catData);
         if (Array.isArray(extData)) setDynamicExtras(extData);
+        setCatalogError(null);
       })
       .catch(err => {
         console.error("Error loading live catalog:", err);
+        setCatalogError(errorMessage(err));
       });
   };
 
@@ -263,19 +268,26 @@ export default function ClientStore({
   useEffect(() => {
     if (!activeTrackingOrder) return;
 
+    let consecutiveFailures = 0;
+
     const interval = setInterval(() => {
-      fetch(`/api/orders/${activeTrackingOrder.orderId}`)
-        .then(res => {
-          if (res.ok) return res.json();
-          throw new Error("Polling error");
-        })
+      apiRequest<Order>(`/api/orders/${activeTrackingOrder.orderId}`)
         .then(data => {
+          consecutiveFailures = 0;
           if (data && data.status !== activeTrackingOrder.status) {
             setActiveTrackingOrder(data);
             showToast(`طقس كوزمي: تحديث حالة الطلب إلى [${translatedStatus[data.status] || data.status}]`, "info");
           }
         })
-        .catch(err => console.error("Error polling status:", err));
+        .catch(err => {
+          console.error("Error polling status:", err);
+          consecutiveFailures += 1;
+          // Warn once the tracked status is demonstrably stale rather than
+          // letting the panel keep showing an outdated status forever.
+          if (consecutiveFailures === 3) {
+            showToast(`تعذر تحديث حالة الطلب: ${errorMessage(err)}`, "error");
+          }
+        });
     }, 5000);
 
     return () => clearInterval(interval);
@@ -466,26 +478,21 @@ export default function ClientStore({
     setIsValidatingCoupon(true);
     setCouponError("");
     try {
-      const res = await fetch("/api/coupons/validate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code: couponCode, subtotal: getSubtotal() })
+      const data = await apiPost<{ coupon: any }>("/api/coupons/validate", {
+        code: couponCode,
+        subtotal: getSubtotal()
       });
-      const data = await res.json();
-      if (res.ok) {
-        setAppliedCoupon(data.coupon);
-        if (soundOn) {
-          audioSynth.playSizzle();
-        }
-        showToast(`تم تفعيل تعويذة الخصم ${data.coupon.code} بنجاح!`, "success");
-      } else {
-        setCouponError(data.error);
-        setAppliedCoupon(null);
-        showToast(data.error || "كود الخصم غير صالح 💀", "error");
+      setAppliedCoupon(data.coupon);
+      if (soundOn) {
+        audioSynth.playSizzle();
       }
+      showToast(`تم تفعيل تعويذة الخصم ${data.coupon.code} بنجاح!`, "success");
     } catch (err) {
       console.error("Validate coupon error:", err);
-      showToast("حدث خطأ أثناء الاتصال للتحقق من الكود.", "error");
+      const message = err instanceof ApiError ? err.message : "حدث خطأ أثناء الاتصال للتحقق من الكود.";
+      setCouponError(message);
+      setAppliedCoupon(null);
+      showToast(message, "error");
     } finally {
       setIsValidatingCoupon(false);
     }
@@ -506,19 +513,12 @@ export default function ClientStore({
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      const response = await fetch("/api/settings", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ googleAppsScriptUrl: appsScriptUrl })
-      });
-      if (response.ok) {
-        showToast("تم حفظ وتحديث رابط السجلات بنجاح!", "success");
-        setShowConfigModal(false);
-      } else {
-        showToast("فشل ربط السجلات البرمجية لجوجل.", "error");
-      }
+      await apiPost("/api/settings", { googleAppsScriptUrl: appsScriptUrl });
+      showToast("تم حفظ وتحديث رابط السجلات بنجاح!", "success");
+      setShowConfigModal(false);
     } catch (err) {
-      showToast("حدث خطأ أثناء الاتصال بالخادم الرئيسي.", "error");
+      console.error("Failed to save settings:", err);
+      showToast(`فشل ربط السجلات البرمجية لجوجل: ${errorMessage(err)}`, "error");
     }
   };
 
@@ -559,39 +559,36 @@ export default function ClientStore({
         totalPrice: getTotalPrice().toFixed(2)
       };
 
-      const response = await fetch("/api/orders", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
+      const orderData = await apiPost<Order & { sheetSync?: string }>("/api/orders", payload);
 
-      if (response.ok) {
-        const orderData = await response.json();
-        setConfirmedOrder(orderData);
-        setActiveTrackingOrder(orderData);
-        // Clear cart & input states
-        setCart([]);
-        setSelectedExtras([]);
-        setCustomerName("");
-        setCustomerPhone("");
-        setDeliveryAddress("");
-        setAppliedCoupon(null);
-        setCouponCode("");
-        setShowCartDrawer(false);
-        fetchOrdersHistory(); // refresh state
-        
-        // Final sound cue
-        if (soundOn) {
-          setTimeout(() => {
-            audioSynth.playGlitchSound();
-          }, 600);
-        }
-      } else {
-        showToast("رفضت الأرواح طلبك. يرجى مراجعة البيانات والمحاولة مجدداً.", "error");
+      setConfirmedOrder(orderData);
+      setActiveTrackingOrder(orderData);
+      // Clear cart & input states
+      setCart([]);
+      setSelectedExtras([]);
+      setCustomerName("");
+      setCustomerPhone("");
+      setDeliveryAddress("");
+      setAppliedCoupon(null);
+      setCouponCode("");
+      setShowCartDrawer(false);
+      fetchOrdersHistory(); // refresh state
+
+      // The order is stored, but the Google Sheets mirror failed: say so rather
+      // than letting the kitchen believe the sheet is up to date.
+      if (orderData.sheetSync === "failed") {
+        showToast("تم تسجيل طلبك، لكن تعذرت مزامنته مع سجلات جوجل شيت.", "info");
+      }
+
+      // Final sound cue
+      if (soundOn) {
+        setTimeout(() => {
+          audioSynth.playGlitchSound();
+        }, 600);
       }
     } catch (err) {
-      console.error(err);
-      showToast("انقطع الاتصال بقاعدة بيانات مطبخ الغول.", "error");
+      console.error("Failed to submit order:", err);
+      showToast(errorMessage(err), "error");
     } finally {
       setIsSubmitting(false);
     }
@@ -609,11 +606,7 @@ export default function ClientStore({
     }
 
     const trimmedId = searchOrderId.trim().toUpperCase();
-    fetch(`/api/orders/${trimmedId}`)
-      .then(res => {
-        if (!res.ok) throw new Error("Ritual not found.");
-        return res.json();
-      })
+    apiRequest<Order>(`/api/orders/${trimmedId}`)
       .then(data => {
         setSearchResult(data);
         setActiveTrackingOrder(data);
@@ -622,7 +615,13 @@ export default function ClientStore({
         }
       })
       .catch(err => {
-        setSearchError("لم نجد معرف الطلب هذا في سجلات الغول المقدسة.");
+        console.error("Failed to look up order:", err);
+        // A missing order and a broken connection are different problems.
+        setSearchError(
+          err instanceof ApiError && err.status === 404
+            ? "لم نجد معرف الطلب هذا في سجلات الغول المقدسة."
+            : `تعذر البحث عن الطلب: ${errorMessage(err)}`
+        );
       });
   };
 
@@ -898,6 +897,20 @@ export default function ClientStore({
               
               {/* Left Column (Items Grid): taking 8 cols */}
               <div className="lg:col-span-8 order-2 lg:order-1">
+                {catalogError && (
+                  <div className="mb-6 p-4 bg-blood-red/15 border border-blood-red/40 rounded-2xl text-xs font-bold text-blood-red flex items-center justify-between gap-3">
+                    <span className="flex items-center gap-2">
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      <span>تعذر تحميل القائمة المحدثة: {catalogError}</span>
+                    </span>
+                    <button
+                      onClick={() => fetchCatalog()}
+                      className="px-3 py-1.5 bg-blood-red/20 hover:bg-blood-red/30 border border-blood-red/40 rounded-lg cursor-pointer shrink-0"
+                    >
+                      إعادة المحاولة
+                    </button>
+                  </div>
+                )}
                 {filteredMenuItems.length === 0 ? (
                   <div className="text-center py-24 border border-dashed border-charcoal rounded-3xl bg-smoky-gray/10">
                     <Flame className="w-12 h-12 text-neutral-700 mx-auto mb-3 animate-pulse" />

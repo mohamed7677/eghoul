@@ -1,10 +1,11 @@
-import express from "express";
+import express, { NextFunction, Request, RequestHandler, Response } from "express";
 import path from "path";
 import fs from "fs";
 import { createServer as createViteServer } from "vite";
 
 const app = express();
 const PORT = 3000;
+const APPS_SCRIPT_TIMEOUT_MS = 5000;
 
 // Ensure local persistence data folder exists
 const DATA_DIR = path.join(process.cwd(), "data");
@@ -22,25 +23,94 @@ const DISCOUNTS_FILE = path.join(DATA_DIR, "discounts.json");
 const MEDIA_FILE = path.join(DATA_DIR, "media.json");
 const COUPONS_FILE = path.join(DATA_DIR, "coupons.json");
 
-// Helper to read JSON files safely
-function readJSONFile<T>(filePath: string, defaultValue: T): T {
-  try {
-    if (fs.existsSync(filePath)) {
-      const content = fs.readFileSync(filePath, "utf-8");
-      return JSON.parse(content) as T;
-    }
-  } catch (err) {
-    console.error(`Error reading file ${filePath}:`, err);
+// Error carrying an HTTP status so route failures reach the client instead of
+// being logged and forgotten.
+class HttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "HttpError";
+    this.status = status;
   }
-  return defaultValue;
 }
 
-// Helper to write JSON files safely
-function writeJSONFile<T>(filePath: string, data: T): void {
+// Reads a JSON collection. A missing file falls back to the default, but an
+// unreadable or corrupted file is an error: falling back there would hide data
+// loss and let the next write overwrite the damaged file with defaults.
+function readJSONFile<T>(filePath: string, defaultValue: T): T {
+  const fileName = path.basename(filePath);
+
+  if (!fs.existsSync(filePath)) {
+    return defaultValue;
+  }
+
+  let content: string;
   try {
-    fs.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf-8");
+    content = fs.readFileSync(filePath, "utf-8");
   } catch (err) {
-    console.error(`Error writing file ${filePath}:`, err);
+    throw new HttpError(500, `Unable to read data file ${fileName}`, { cause: err });
+  }
+
+  try {
+    return JSON.parse(content) as T;
+  } catch (err) {
+    throw new HttpError(500, `Data file ${fileName} contains invalid JSON`, { cause: err });
+  }
+}
+
+// Writes a JSON collection atomically so a crash mid-write cannot truncate the
+// existing data, and surfaces failures instead of reporting a phantom success.
+function writeJSONFile<T>(filePath: string, data: T): void {
+  const tempPath = `${filePath}.tmp`;
+  try {
+    fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), "utf-8");
+    fs.renameSync(tempPath, filePath);
+  } catch (err) {
+    fs.rmSync(tempPath, { force: true });
+    throw new HttpError(500, `Unable to persist data file ${path.basename(filePath)}`, { cause: err });
+  }
+}
+
+// Express 4 does not forward rejected promises from handlers, so unhandled
+// async failures would hang the request. This routes them to the error handler.
+function handle(fn: (req: Request, res: Response) => unknown): RequestHandler {
+  return (req, res, next) => {
+    try {
+      Promise.resolve(fn(req, res)).catch(next);
+    } catch (err) {
+      next(err);
+    }
+  };
+}
+
+// Mirrors an order to the configured Google Apps Script endpoint. Never throws:
+// the caller decides what to report, but a failure is always visible in the
+// response payload rather than only in the logs.
+async function forwardToAppsScript(
+  url: string,
+  payload: Record<string, unknown>
+): Promise<"synced" | "failed"> {
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain" },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(APPS_SCRIPT_TIMEOUT_MS)
+    });
+
+    if (!response.ok) {
+      const body = await response.text().catch(() => "");
+      console.error(
+        `Apps Script rejected order ${payload.orderId} with status ${response.status}: ${body.slice(0, 500)}`
+      );
+      return "failed";
+    }
+
+    return "synced";
+  } catch (err) {
+    console.error(`Failed to forward order ${payload.orderId} to Apps Script:`, err);
+    return "failed";
   }
 }
 
@@ -246,12 +316,14 @@ const INITIAL_COUPONS = [
 ];
 
 // Initialize local JSON collections on startup if they do not exist
-if (!fs.existsSync(MENU_FILE)) writeJSONFile(MENU_FILE, INITIAL_MENU);
-if (!fs.existsSync(CATEGORIES_FILE)) writeJSONFile(CATEGORIES_FILE, INITIAL_CATEGORIES);
-if (!fs.existsSync(EXTRAS_FILE)) writeJSONFile(EXTRAS_FILE, INITIAL_EXTRAS);
-if (!fs.existsSync(DISCOUNTS_FILE)) writeJSONFile(DISCOUNTS_FILE, []);
-if (!fs.existsSync(MEDIA_FILE)) writeJSONFile(MEDIA_FILE, INITIAL_MEDIA);
-if (!fs.existsSync(COUPONS_FILE)) writeJSONFile(COUPONS_FILE, INITIAL_COUPONS);
+function initializeDataFiles(): void {
+  if (!fs.existsSync(MENU_FILE)) writeJSONFile(MENU_FILE, INITIAL_MENU);
+  if (!fs.existsSync(CATEGORIES_FILE)) writeJSONFile(CATEGORIES_FILE, INITIAL_CATEGORIES);
+  if (!fs.existsSync(EXTRAS_FILE)) writeJSONFile(EXTRAS_FILE, INITIAL_EXTRAS);
+  if (!fs.existsSync(DISCOUNTS_FILE)) writeJSONFile(DISCOUNTS_FILE, []);
+  if (!fs.existsSync(MEDIA_FILE)) writeJSONFile(MEDIA_FILE, INITIAL_MEDIA);
+  if (!fs.existsSync(COUPONS_FILE)) writeJSONFile(COUPONS_FILE, INITIAL_COUPONS);
+}
 
 // Helper to check and expire discounts automatically
 function checkAndExpireDiscounts(items: any[]): any[] {
@@ -302,40 +374,40 @@ function checkAndExpireDiscounts(items: any[]): any[] {
 // =================================================================
 
 // 1. Get Settings
-app.get("/api/settings", (req, res) => {
+app.get("/api/settings", handle((req, res) => {
   const settings = readJSONFile(SETTINGS_FILE, { googleAppsScriptUrl: "" });
   res.json(settings);
-});
+}));
 
 // 2. Save Settings
-app.post("/api/settings", (req, res) => {
+app.post("/api/settings", handle((req, res) => {
   const { googleAppsScriptUrl } = req.body;
   const settings = { googleAppsScriptUrl: googleAppsScriptUrl || "" };
   writeJSONFile(SETTINGS_FILE, settings);
   res.json({ status: "success", settings });
-});
+}));
 
 // 3. Get all orders
-app.get("/api/orders", (req, res) => {
+app.get("/api/orders", handle((req, res) => {
   const orders = readJSONFile(ORDERS_FILE, []);
   const sortedOrders = [...orders].sort(
     (a: any, b: any) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
   );
   res.json(sortedOrders);
-});
+}));
 
 // 4. Get order by ID
-app.get("/api/orders/:id", (req, res) => {
+app.get("/api/orders/:id", handle((req, res) => {
   const orders = readJSONFile<any[]>(ORDERS_FILE, []);
   const order = orders.find((o) => o.orderId === req.params.id);
   if (!order) {
     return res.status(404).json({ error: "Order not found" });
   }
   res.json(order);
-});
+}));
 
 // 5. Update order status
-app.post("/api/orders/update-status", (req, res) => {
+app.post("/api/orders/update-status", handle(async (req, res) => {
   const { orderId, status } = req.body;
   if (!orderId || !status) {
     return res.status(400).json({ error: "orderId and status are required" });
@@ -352,33 +424,30 @@ app.post("/api/orders/update-status", (req, res) => {
   
   // Forward to Google Sheets if configured
   const settings = readJSONFile(SETTINGS_FILE, { googleAppsScriptUrl: "" });
+  let sheetSync: "disabled" | "synced" | "failed" = "disabled";
   if (settings.googleAppsScriptUrl) {
     const order = orders[index];
-    const itemsStr = order.items.map((i: any) => `${i.quantity}x ${i.name}`).join(", ");
-    const extrasStr = order.extras.join(", ");
+    const itemsStr = (order.items || []).map((i: any) => `${i.quantity}x ${i.name}`).join(", ");
+    const extrasStr = (order.extras || []).join(", ");
     
-    fetch(settings.googleAppsScriptUrl, {
-      method: "POST",
-      headers: { "Content-Type": "text/plain" },
-      body: JSON.stringify({
-        orderId: order.orderId,
-        name: order.name,
-        phone: order.phone,
-        items: itemsStr,
-        extras: extrasStr,
-        totalPrice: order.totalPrice,
-        timestamp: order.timestamp,
-        status: order.status,
-        action: "updateStatus"
-      })
-    }).catch(err => console.error("Error forwarding status update to Apps Script:", err));
+    sheetSync = await forwardToAppsScript(settings.googleAppsScriptUrl, {
+      orderId: order.orderId,
+      name: order.name,
+      phone: order.phone,
+      items: itemsStr,
+      extras: extrasStr,
+      totalPrice: order.totalPrice,
+      timestamp: order.timestamp,
+      status: order.status,
+      action: "updateStatus"
+    });
   }
   
-  res.json({ status: "success", order: orders[index] });
-});
+  res.json({ status: "success", order: orders[index], sheetSync });
+}));
 
 // 6. Submit a new order
-app.post("/api/orders", async (req, res) => {
+app.post("/api/orders", handle(async (req, res) => {
   const { name, phone, address, items, extras, totalPrice } = req.body;
   
   if (!name || !phone || !items || items.length === 0) {
@@ -406,43 +475,38 @@ app.post("/api/orders", async (req, res) => {
   writeJSONFile(ORDERS_FILE, orders);
   
   const settings = readJSONFile(SETTINGS_FILE, { googleAppsScriptUrl: "" });
+  let sheetSync: "disabled" | "synced" | "failed" = "disabled";
   if (settings.googleAppsScriptUrl) {
     const itemsStr = items.map((i: any) => `${i.quantity}x ${i.name}`).join(", ");
     const extrasStr = (extras || []).join(", ");
     
-    fetch(settings.googleAppsScriptUrl, {
-      method: "POST",
-      headers: { "Content-Type": "text/plain" },
-      body: JSON.stringify({
-        orderId: newOrder.orderId,
-        name: newOrder.name,
-        phone: newOrder.phone,
-        items: itemsStr,
-        extras: extrasStr,
-        totalPrice: newOrder.totalPrice,
-        timestamp: newOrder.timestamp,
-        status: newOrder.status
-      })
-    })
-    .then((response) => console.log(`Forwarded order. Status: ${response.status}`))
-    .catch((err) => console.error("Failed to forward order to Google Sheets:", err.message));
+    sheetSync = await forwardToAppsScript(settings.googleAppsScriptUrl, {
+      orderId: newOrder.orderId,
+      name: newOrder.name,
+      phone: newOrder.phone,
+      items: itemsStr,
+      extras: extrasStr,
+      totalPrice: newOrder.totalPrice,
+      timestamp: newOrder.timestamp,
+      status: newOrder.status
+    });
   }
   
-  res.status(201).json(newOrder);
-});
+  res.status(201).json({ ...newOrder, sheetSync });
+}));
 
 
 // ── DYNAMIC MENU API (CRUD & DUPLICATION) ──
 
-app.get("/api/menu", (req, res) => {
+app.get("/api/menu", handle((req, res) => {
   let menu = readJSONFile<any[]>(MENU_FILE, INITIAL_MENU);
   menu = checkAndExpireDiscounts(menu);
   // Sort by displayOrder ascending
   const sortedMenu = [...menu].sort((a, b) => (a.displayOrder || 0) - (b.displayOrder || 0));
   res.json(sortedMenu);
-});
+}));
 
-app.post("/api/menu", (req, res) => {
+app.post("/api/menu", handle((req, res) => {
   const item = req.body;
   if (!item.id) {
     return res.status(400).json({ error: "Item id is required" });
@@ -461,9 +525,9 @@ app.post("/api/menu", (req, res) => {
   
   writeJSONFile(MENU_FILE, menu);
   res.json({ status: "success", item });
-});
+}));
 
-app.post("/api/menu/delete", (req, res) => {
+app.post("/api/menu/delete", handle((req, res) => {
   const { id } = req.body;
   if (!id) {
     return res.status(400).json({ error: "Id is required" });
@@ -473,9 +537,9 @@ app.post("/api/menu/delete", (req, res) => {
   const updatedMenu = menu.filter((m) => m.id !== id);
   writeJSONFile(MENU_FILE, updatedMenu);
   res.json({ status: "success", id });
-});
+}));
 
-app.post("/api/menu/duplicate", (req, res) => {
+app.post("/api/menu/duplicate", handle((req, res) => {
   const { id } = req.body;
   if (!id) {
     return res.status(400).json({ error: "Id is required" });
@@ -499,18 +563,18 @@ app.post("/api/menu/duplicate", (req, res) => {
   menu.push(duplicate);
   writeJSONFile(MENU_FILE, menu);
   res.json({ status: "success", item: duplicate });
-});
+}));
 
 
 // ── DYNAMIC CATEGORIES API ──
 
-app.get("/api/categories", (req, res) => {
+app.get("/api/categories", handle((req, res) => {
   const categories = readJSONFile<any[]>(CATEGORIES_FILE, INITIAL_CATEGORIES);
   const sorted = [...categories].sort((a, b) => (a.displayOrder || 0) - (b.displayOrder || 0));
   res.json(sorted);
-});
+}));
 
-app.post("/api/categories", (req, res) => {
+app.post("/api/categories", handle((req, res) => {
   const category = req.body;
   if (!category.id) {
     return res.status(400).json({ error: "Category id is required" });
@@ -527,9 +591,9 @@ app.post("/api/categories", (req, res) => {
   
   writeJSONFile(CATEGORIES_FILE, categories);
   res.json({ status: "success", category });
-});
+}));
 
-app.post("/api/categories/delete", (req, res) => {
+app.post("/api/categories/delete", handle((req, res) => {
   const { id } = req.body;
   if (!id) {
     return res.status(400).json({ error: "Id is required" });
@@ -539,17 +603,17 @@ app.post("/api/categories/delete", (req, res) => {
   const updated = categories.filter((c) => c.id !== id);
   writeJSONFile(CATEGORIES_FILE, updated);
   res.json({ status: "success", id });
-});
+}));
 
 
 // ── DYNAMIC EXTRAS / ADD-ONS API ──
 
-app.get("/api/extras", (req, res) => {
+app.get("/api/extras", handle((req, res) => {
   const extras = readJSONFile<any[]>(EXTRAS_FILE, INITIAL_EXTRAS);
   res.json(extras);
-});
+}));
 
-app.post("/api/extras", (req, res) => {
+app.post("/api/extras", handle((req, res) => {
   const extra = req.body;
   if (!extra.id) {
     return res.status(400).json({ error: "Extra id is required" });
@@ -566,9 +630,9 @@ app.post("/api/extras", (req, res) => {
   
   writeJSONFile(EXTRAS_FILE, extras);
   res.json({ status: "success", extra });
-});
+}));
 
-app.post("/api/extras/delete", (req, res) => {
+app.post("/api/extras/delete", handle((req, res) => {
   const { id } = req.body;
   if (!id) {
     return res.status(400).json({ error: "Id is required" });
@@ -578,17 +642,17 @@ app.post("/api/extras/delete", (req, res) => {
   const updated = extras.filter((e) => e.id !== id);
   writeJSONFile(EXTRAS_FILE, updated);
   res.json({ status: "success", id });
-});
+}));
 
 
 // ── MEDIA LIBRARY API ──
 
-app.get("/api/media", (req, res) => {
+app.get("/api/media", handle((req, res) => {
   const media = readJSONFile<any[]>(MEDIA_FILE, INITIAL_MEDIA);
   res.json(media);
-});
+}));
 
-app.post("/api/media/upload", (req, res) => {
+app.post("/api/media/upload", handle((req, res) => {
   const { name, url, size, type } = req.body;
   if (!url || !name) {
     return res.status(400).json({ error: "url and name are required" });
@@ -606,9 +670,9 @@ app.post("/api/media/upload", (req, res) => {
   media.unshift(newItem); // put at start
   writeJSONFile(MEDIA_FILE, media);
   res.json({ status: "success", item: newItem });
-});
+}));
 
-app.post("/api/media/delete", (req, res) => {
+app.post("/api/media/delete", handle((req, res) => {
   const { id } = req.body;
   if (!id) {
     return res.status(400).json({ error: "Id is required" });
@@ -618,17 +682,17 @@ app.post("/api/media/delete", (req, res) => {
   const updated = media.filter((m) => m.id !== id);
   writeJSONFile(MEDIA_FILE, updated);
   res.json({ status: "success", id });
-});
+}));
 
 
 // ── DYNAMIC COUPONS API ──
 
-app.get("/api/coupons", (req, res) => {
+app.get("/api/coupons", handle((req, res) => {
   const coupons = readJSONFile<any[]>(COUPONS_FILE, INITIAL_COUPONS);
   res.json(coupons);
-});
+}));
 
-app.post("/api/coupons", (req, res) => {
+app.post("/api/coupons", handle((req, res) => {
   const coupon = req.body;
   if (!coupon.code) {
     return res.status(400).json({ error: "Coupon code is required" });
@@ -654,9 +718,9 @@ app.post("/api/coupons", (req, res) => {
   
   writeJSONFile(COUPONS_FILE, coupons);
   res.json({ status: "success", coupon: processedCoupon });
-});
+}));
 
-app.post("/api/coupons/delete", (req, res) => {
+app.post("/api/coupons/delete", handle((req, res) => {
   const { code } = req.body;
   if (!code) {
     return res.status(400).json({ error: "Code is required" });
@@ -666,12 +730,17 @@ app.post("/api/coupons/delete", (req, res) => {
   const updated = coupons.filter((c) => c.code.toUpperCase() !== code.toUpperCase());
   writeJSONFile(COUPONS_FILE, updated);
   res.json({ status: "success", code });
-});
+}));
 
-app.post("/api/coupons/validate", (req, res) => {
+app.post("/api/coupons/validate", handle((req, res) => {
   const { code, subtotal } = req.body;
   if (!code) {
     return res.status(400).json({ error: "Code is required" });
+  }
+
+  const subtotalValue = Number(subtotal);
+  if (!Number.isFinite(subtotalValue) || subtotalValue < 0) {
+    return res.status(400).json({ error: "A valid subtotal is required" });
   }
   
   const coupons = readJSONFile<any[]>(COUPONS_FILE, INITIAL_COUPONS);
@@ -681,18 +750,49 @@ app.post("/api/coupons/validate", (req, res) => {
     return res.status(404).json({ error: "كود الخصم غير موجود أو انتهت صلاحيته 💀" });
   }
   
-  if (subtotal < coupon.minOrder) {
+  if (subtotalValue < coupon.minOrder) {
     return res.status(400).json({ 
-      error: `الحد الأدنى لاستخدام هذا الميثاق هو ${coupon.minOrder} ج.م. قيمة وليمتك الحالية ${subtotal} ج.م.` 
+      error: `الحد الأدنى لاستخدام هذا الميثاق هو ${coupon.minOrder} ج.م. قيمة وليمتك الحالية ${subtotalValue} ج.م.` 
     });
   }
   
   res.json({ status: "success", coupon });
+}));
+
+
+// Unknown API routes must not fall through to the SPA handler: the client
+// would receive an HTML document where it expects JSON.
+app.use("/api", (req, res) => {
+  res.status(404).json({ error: `Unknown API endpoint: ${req.method} /api${req.path}` });
 });
 
+// Central error handler: every route failure becomes a JSON error response.
+function errorHandler(err: unknown, req: Request, res: Response, next: NextFunction): void {
+  console.error(`Error handling ${req.method} ${req.originalUrl}:`, err);
+
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+
+  if (err instanceof HttpError) {
+    res.status(err.status).json({ error: err.message });
+    return;
+  }
+
+  // Thrown by express.json() for malformed request bodies.
+  if (err instanceof SyntaxError && "body" in err) {
+    res.status(400).json({ error: "Request body is not valid JSON" });
+    return;
+  }
+
+  res.status(500).json({ error: "Internal server error" });
+}
 
 // Vite Middleware Integration & Production Serving
 async function startServer() {
+  initializeDataFiles();
+
   if (process.env.NODE_ENV !== "production") {
     console.log("Starting server in DEVELOPMENT mode...");
     const vite = await createViteServer({
@@ -709,9 +809,22 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`AL-GHOUL Burger Kitchen server running on http://localhost:${PORT}`);
+  app.use(errorHandler);
+
+  await new Promise<void>((resolve, reject) => {
+    const server = app.listen(PORT, "0.0.0.0", () => {
+      console.log(`AL-GHOUL Burger Kitchen server running on http://localhost:${PORT}`);
+      resolve();
+    });
+    server.on("error", reject);
   });
 }
 
-startServer();
+process.on("unhandledRejection", (reason) => {
+  console.error("Unhandled promise rejection:", reason);
+});
+
+startServer().catch((err) => {
+  console.error("Failed to start server:", err);
+  process.exit(1);
+});

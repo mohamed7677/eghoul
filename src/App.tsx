@@ -3,7 +3,8 @@ import ClientStore from "./components/ClientStore";
 import AdminDashboard from "./components/AdminDashboard";
 import { Order } from "./types";
 import { audioSynth } from "./utils/audio";
-import { ShieldAlert, Key, Eye, EyeOff, Sparkles, LogIn, ChevronLeft } from "lucide-react";
+import { apiRequest, errorMessage } from "./utils/api";
+import { ShieldAlert, Key, Eye, EyeOff, Sparkles, LogIn, ChevronLeft, AlertTriangle } from "lucide-react";
 
 export default function App() {
   const [route, setRoute] = useState<"client" | "admin">(
@@ -11,6 +12,7 @@ export default function App() {
   );
   
   const [ordersHistory, setOrdersHistory] = useState<Order[]>([]);
+  const [ordersError, setOrdersError] = useState<string | null>(null);
   const [soundOn, setSoundOn] = useState(false);
 
   // Secure isolation authentication state
@@ -35,14 +37,17 @@ export default function App() {
   }, []);
 
   const fetchOrdersHistory = () => {
-    fetch("/api/orders")
-      .then(res => res.json())
+    apiRequest<Order[]>("/api/orders")
       .then(data => {
         if (Array.isArray(data)) {
           setOrdersHistory(data);
         }
+        setOrdersError(null);
       })
-      .catch(err => console.error("Error fetching orders:", err));
+      .catch(err => {
+        console.error("Error fetching orders:", err);
+        setOrdersError(errorMessage(err));
+      });
   };
 
   useEffect(() => {
@@ -213,7 +218,22 @@ export default function App() {
               <p className="text-[10px] sm:text-xs text-neutral-400 mt-1">إدارة الطقوس، والطلبات، والخصومات والمخزون الحي</p>
             </div>
           </div>
-          
+
+          {ordersError && (
+            <div className="mb-6 p-4 bg-blood-red/15 border border-blood-red/40 rounded-2xl text-xs font-bold text-blood-red flex items-center justify-between gap-3">
+              <span className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>تعذر تحميل سجل الطلبات: {ordersError}</span>
+              </span>
+              <button
+                onClick={fetchOrdersHistory}
+                className="px-3 py-1.5 bg-blood-red/20 hover:bg-blood-red/30 border border-blood-red/40 rounded-lg cursor-pointer shrink-0"
+              >
+                إعادة المحاولة
+              </button>
+            </div>
+          )}
+
           <AdminDashboard
             orders={ordersHistory}
             onRefreshOrders={fetchOrdersHistory}

@@ -16,7 +16,7 @@ class DarkAmbientSynthesizer {
       this.ctx = new AudioCtx();
     }
     if (this.ctx.state === "suspended") {
-      this.ctx.resume();
+      this.ctx.resume().catch(err => console.warn("Could not resume audio context:", err));
     }
   }
 
@@ -93,7 +93,9 @@ class DarkAmbientSynthesizer {
           try {
             osc1?.stop();
             osc2?.stop();
-          } catch (e) {}
+          } catch (err) {
+            console.warn("Could not stop drone oscillators:", err);
+          }
         }, 1100);
       }
       this.isDroneActive = false;
@@ -136,7 +138,9 @@ class DarkAmbientSynthesizer {
       // Double beat: Thump-thump
       playPulse(0, 55, 0.7);
       playPulse(0.22, 50, 0.5);
-    } catch (e) {}
+    } catch (err) {
+      console.warn("Could not play heartbeat sound:", err);
+    }
   }
 
   // Sizzle when item is added to cart
@@ -186,7 +190,9 @@ class DarkAmbientSynthesizer {
       noise.start();
       osc.start();
       osc.stop(ctx.currentTime + 0.15);
-    } catch (e) {}
+    } catch (err) {
+      console.warn("Could not play sizzle sound:", err);
+    }
   }
 
   // Glitch effect on successful order
@@ -245,7 +251,9 @@ class DarkAmbientSynthesizer {
       mainOsc.start(time);
       mainOsc.stop(time + duration);
       noise.start(time);
-    } catch (e) {}
+    } catch (err) {
+      console.warn("Could not play glitch sound:", err);
+    }
   }
 }
 
