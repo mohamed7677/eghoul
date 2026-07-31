@@ -1,7 +1,12 @@
-import express from "express";
+import express, { NextFunction, Request, Response } from "express";
 import path from "path";
 import fs from "fs";
+import crypto from "crypto";
+import dotenv from "dotenv";
 import { createServer as createViteServer } from "vite";
+
+dotenv.config({ path: ".env.local" });
+dotenv.config();
 
 const app = express();
 const PORT = 3000;
@@ -45,7 +50,161 @@ function writeJSONFile<T>(filePath: string, data: T): void {
 }
 
 // Express middlewares
-app.use(express.json({ limit: "25mb" })); // Increase limit for media library base64 uploads
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  next();
+});
+// Media library uploads carry base64 payloads and need a larger budget than the rest of the API.
+app.use("/api/media/upload", express.json({ limit: "25mb" }));
+app.use(express.json({ limit: "200kb" }));
+
+// =================================================================
+// ADMIN AUTHENTICATION
+// =================================================================
+
+const ADMIN_PASSCODE = process.env.ADMIN_PASSCODE || "";
+const SESSION_SECRET =
+  process.env.ADMIN_SESSION_SECRET || crypto.randomBytes(32).toString("hex");
+const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_ATTEMPTS = 10;
+
+if (!ADMIN_PASSCODE) {
+  console.warn(
+    "[security] ADMIN_PASSCODE is not set - the admin dashboard and all admin APIs are disabled."
+  );
+}
+if (!process.env.ADMIN_SESSION_SECRET) {
+  console.warn(
+    "[security] ADMIN_SESSION_SECRET is not set - a random secret was generated, admin sessions will not survive a restart."
+  );
+}
+
+function timingSafeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function sign(payload: string): string {
+  return crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("hex");
+}
+
+function issueAdminToken(): string {
+  const payload = `${Date.now() + SESSION_TTL_MS}.${crypto.randomBytes(12).toString("hex")}`;
+  return `${payload}.${sign(payload)}`;
+}
+
+function isValidAdminToken(token: string): boolean {
+  const parts = token.split(".");
+  if (parts.length !== 3) return false;
+  const [expiry, nonce, signature] = parts;
+  if (!timingSafeEqual(signature, sign(`${expiry}.${nonce}`))) return false;
+  const expiresAt = Number(expiry);
+  return Number.isFinite(expiresAt) && Date.now() < expiresAt;
+}
+
+function requireAdmin(req: Request, res: Response, next: NextFunction) {
+  const header = req.header("authorization") || "";
+  const token = header.startsWith("Bearer ") ? header.slice("Bearer ".length) : "";
+  if (!token || !isValidAdminToken(token)) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+  next();
+}
+
+const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function loginRateLimited(ip: string): boolean {
+  const now = Date.now();
+  const entry = loginAttempts.get(ip);
+  if (!entry || now > entry.resetAt) {
+    loginAttempts.set(ip, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+    return false;
+  }
+  entry.count += 1;
+  return entry.count > LOGIN_MAX_ATTEMPTS;
+}
+
+app.post("/api/admin/login", (req, res) => {
+  if (loginRateLimited(req.ip || "unknown")) {
+    return res.status(429).json({ error: "Too many attempts, try again later" });
+  }
+  if (!ADMIN_PASSCODE) {
+    return res.status(503).json({ error: "Admin access is not configured on this server" });
+  }
+  const { passcode } = req.body || {};
+  if (typeof passcode !== "string" || !timingSafeEqual(passcode, ADMIN_PASSCODE)) {
+    return res.status(401).json({ error: "Invalid passcode" });
+  }
+  res.json({ status: "success", token: issueAdminToken(), expiresIn: SESSION_TTL_MS });
+});
+
+app.get("/api/admin/session", requireAdmin, (_req, res) => {
+  res.json({ status: "success" });
+});
+
+// =================================================================
+// INPUT VALIDATION HELPERS
+// =================================================================
+
+function isNonEmptyString(value: unknown, maxLength: number): value is string {
+  return typeof value === "string" && value.trim().length > 0 && value.length <= maxLength;
+}
+
+// Only Google Apps Script endpoints may be called by the server, so a stored
+// settings value cannot be used to reach internal hosts.
+const ALLOWED_WEBHOOK_HOSTS = ["script.google.com", "script.googleusercontent.com"];
+
+function isAllowedWebhookUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && ALLOWED_WEBHOOK_HOSTS.includes(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+const ALLOWED_MEDIA_DATA_URL = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/;
+
+function isAllowedMediaUrl(value: string): boolean {
+  if (ALLOWED_MEDIA_DATA_URL.test(value)) return true;
+  if (value.startsWith("/") && !value.startsWith("//")) return true;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+// Orders are shown to staff and forwarded to external sheets, so only the
+// fields the storefront needs are persisted, with bounded sizes.
+function sanitizeOrderItems(items: unknown): { quantity: number; name: string; price: number }[] | null {
+  if (!Array.isArray(items) || items.length === 0 || items.length > 50) return null;
+  const sanitized = [];
+  for (const raw of items) {
+    if (!raw || typeof raw !== "object") return null;
+    const item = raw as Record<string, unknown>;
+    if (!isNonEmptyString(item.name, 200)) return null;
+    const quantity = Number(item.quantity);
+    const price = Number(item.price);
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 99) return null;
+    if (!Number.isFinite(price) || price < 0 || price > 100000) return null;
+    sanitized.push({ ...(raw as object), name: item.name, quantity, price } as any);
+  }
+  return sanitized;
+}
+
+function sanitizeExtras(extras: unknown): string[] | null {
+  if (extras === undefined || extras === null) return [];
+  if (!Array.isArray(extras) || extras.length > 50) return null;
+  if (!extras.every((e) => typeof e === "string" && e.length <= 200)) return null;
+  return extras as string[];
+}
 
 // =================================================================
 // DATA STORAGE INITIALIZATION WITH DEFAULT AL-GHOUL THEMATIC DATA
@@ -302,21 +461,26 @@ function checkAndExpireDiscounts(items: any[]): any[] {
 // =================================================================
 
 // 1. Get Settings
-app.get("/api/settings", (req, res) => {
+app.get("/api/settings", requireAdmin, (req, res) => {
   const settings = readJSONFile(SETTINGS_FILE, { googleAppsScriptUrl: "" });
   res.json(settings);
 });
 
 // 2. Save Settings
-app.post("/api/settings", (req, res) => {
+app.post("/api/settings", requireAdmin, (req, res) => {
   const { googleAppsScriptUrl } = req.body;
+  if (googleAppsScriptUrl && !isAllowedWebhookUrl(String(googleAppsScriptUrl))) {
+    return res.status(400).json({
+      error: `googleAppsScriptUrl must be an https URL on ${ALLOWED_WEBHOOK_HOSTS.join(" or ")}`
+    });
+  }
   const settings = { googleAppsScriptUrl: googleAppsScriptUrl || "" };
   writeJSONFile(SETTINGS_FILE, settings);
   res.json({ status: "success", settings });
 });
 
 // 3. Get all orders
-app.get("/api/orders", (req, res) => {
+app.get("/api/orders", requireAdmin, (req, res) => {
   const orders = readJSONFile(ORDERS_FILE, []);
   const sortedOrders = [...orders].sort(
     (a: any, b: any) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
@@ -324,18 +488,25 @@ app.get("/api/orders", (req, res) => {
   res.json(sortedOrders);
 });
 
-// 4. Get order by ID
+// 4. Get order by ID (public tracking - never exposes customer contact details)
 app.get("/api/orders/:id", (req, res) => {
   const orders = readJSONFile<any[]>(ORDERS_FILE, []);
   const order = orders.find((o) => o.orderId === req.params.id);
   if (!order) {
     return res.status(404).json({ error: "Order not found" });
   }
-  res.json(order);
+  res.json({
+    orderId: order.orderId,
+    items: order.items,
+    extras: order.extras,
+    totalPrice: order.totalPrice,
+    timestamp: order.timestamp,
+    status: order.status
+  });
 });
 
 // 5. Update order status
-app.post("/api/orders/update-status", (req, res) => {
+app.post("/api/orders/update-status", requireAdmin, (req, res) => {
   const { orderId, status } = req.body;
   if (!orderId || !status) {
     return res.status(400).json({ error: "orderId and status are required" });
@@ -352,7 +523,7 @@ app.post("/api/orders/update-status", (req, res) => {
   
   // Forward to Google Sheets if configured
   const settings = readJSONFile(SETTINGS_FILE, { googleAppsScriptUrl: "" });
-  if (settings.googleAppsScriptUrl) {
+  if (settings.googleAppsScriptUrl && isAllowedWebhookUrl(settings.googleAppsScriptUrl)) {
     const order = orders[index];
     const itemsStr = order.items.map((i: any) => `${i.quantity}x ${i.name}`).join(", ");
     const extrasStr = order.extras.join(", ");
@@ -380,9 +551,24 @@ app.post("/api/orders/update-status", (req, res) => {
 // 6. Submit a new order
 app.post("/api/orders", async (req, res) => {
   const { name, phone, address, items, extras, totalPrice } = req.body;
-  
-  if (!name || !phone || !items || items.length === 0) {
-    return res.status(400).json({ error: "Name, phone, and items are required" });
+
+  if (!isNonEmptyString(name, 120) || !isNonEmptyString(phone, 30)) {
+    return res.status(400).json({ error: "Name and phone are required" });
+  }
+  if (address !== undefined && address !== null && (typeof address !== "string" || address.length > 500)) {
+    return res.status(400).json({ error: "Invalid address" });
+  }
+  const sanitizedItems = sanitizeOrderItems(items);
+  if (!sanitizedItems) {
+    return res.status(400).json({ error: "Invalid items" });
+  }
+  const sanitizedExtras = sanitizeExtras(extras);
+  if (!sanitizedExtras) {
+    return res.status(400).json({ error: "Invalid extras" });
+  }
+  const total = parseFloat(totalPrice);
+  if (!Number.isFinite(total) || total < 0 || total > 1000000) {
+    return res.status(400).json({ error: "Invalid totalPrice" });
   }
   
   const randomDigits = Math.floor(1000 + Math.random() * 9000);
@@ -394,9 +580,9 @@ app.post("/api/orders", async (req, res) => {
     name,
     phone,
     address: address || "Dine In / Pick Up",
-    items,
-    extras: extras || [],
-    totalPrice: parseFloat(totalPrice) || 0,
+    items: sanitizedItems,
+    extras: sanitizedExtras,
+    totalPrice: total,
     timestamp: new Date().toISOString(),
     status: "New"
   };
@@ -406,9 +592,9 @@ app.post("/api/orders", async (req, res) => {
   writeJSONFile(ORDERS_FILE, orders);
   
   const settings = readJSONFile(SETTINGS_FILE, { googleAppsScriptUrl: "" });
-  if (settings.googleAppsScriptUrl) {
-    const itemsStr = items.map((i: any) => `${i.quantity}x ${i.name}`).join(", ");
-    const extrasStr = (extras || []).join(", ");
+  if (settings.googleAppsScriptUrl && isAllowedWebhookUrl(settings.googleAppsScriptUrl)) {
+    const itemsStr = sanitizedItems.map((i: any) => `${i.quantity}x ${i.name}`).join(", ");
+    const extrasStr = sanitizedExtras.join(", ");
     
     fetch(settings.googleAppsScriptUrl, {
       method: "POST",
@@ -442,7 +628,7 @@ app.get("/api/menu", (req, res) => {
   res.json(sortedMenu);
 });
 
-app.post("/api/menu", (req, res) => {
+app.post("/api/menu", requireAdmin, (req, res) => {
   const item = req.body;
   if (!item.id) {
     return res.status(400).json({ error: "Item id is required" });
@@ -463,7 +649,7 @@ app.post("/api/menu", (req, res) => {
   res.json({ status: "success", item });
 });
 
-app.post("/api/menu/delete", (req, res) => {
+app.post("/api/menu/delete", requireAdmin, (req, res) => {
   const { id } = req.body;
   if (!id) {
     return res.status(400).json({ error: "Id is required" });
@@ -475,7 +661,7 @@ app.post("/api/menu/delete", (req, res) => {
   res.json({ status: "success", id });
 });
 
-app.post("/api/menu/duplicate", (req, res) => {
+app.post("/api/menu/duplicate", requireAdmin, (req, res) => {
   const { id } = req.body;
   if (!id) {
     return res.status(400).json({ error: "Id is required" });
@@ -510,7 +696,7 @@ app.get("/api/categories", (req, res) => {
   res.json(sorted);
 });
 
-app.post("/api/categories", (req, res) => {
+app.post("/api/categories", requireAdmin, (req, res) => {
   const category = req.body;
   if (!category.id) {
     return res.status(400).json({ error: "Category id is required" });
@@ -529,7 +715,7 @@ app.post("/api/categories", (req, res) => {
   res.json({ status: "success", category });
 });
 
-app.post("/api/categories/delete", (req, res) => {
+app.post("/api/categories/delete", requireAdmin, (req, res) => {
   const { id } = req.body;
   if (!id) {
     return res.status(400).json({ error: "Id is required" });
@@ -549,7 +735,7 @@ app.get("/api/extras", (req, res) => {
   res.json(extras);
 });
 
-app.post("/api/extras", (req, res) => {
+app.post("/api/extras", requireAdmin, (req, res) => {
   const extra = req.body;
   if (!extra.id) {
     return res.status(400).json({ error: "Extra id is required" });
@@ -568,7 +754,7 @@ app.post("/api/extras", (req, res) => {
   res.json({ status: "success", extra });
 });
 
-app.post("/api/extras/delete", (req, res) => {
+app.post("/api/extras/delete", requireAdmin, (req, res) => {
   const { id } = req.body;
   if (!id) {
     return res.status(400).json({ error: "Id is required" });
@@ -583,15 +769,18 @@ app.post("/api/extras/delete", (req, res) => {
 
 // ── MEDIA LIBRARY API ──
 
-app.get("/api/media", (req, res) => {
+app.get("/api/media", requireAdmin, (req, res) => {
   const media = readJSONFile<any[]>(MEDIA_FILE, INITIAL_MEDIA);
   res.json(media);
 });
 
-app.post("/api/media/upload", (req, res) => {
-  const { name, url, size, type } = req.body;
-  if (!url || !name) {
+app.post("/api/media/upload", requireAdmin, (req, res) => {
+  const { name, url, size, type } = req.body || {};
+  if (!isNonEmptyString(name, 200) || typeof url !== "string" || !url) {
     return res.status(400).json({ error: "url and name are required" });
+  }
+  if (!isAllowedMediaUrl(url)) {
+    return res.status(400).json({ error: "url must be an https URL, a site-relative path, or an image data URL" });
   }
   
   const media = readJSONFile<any[]>(MEDIA_FILE, INITIAL_MEDIA);
@@ -608,7 +797,7 @@ app.post("/api/media/upload", (req, res) => {
   res.json({ status: "success", item: newItem });
 });
 
-app.post("/api/media/delete", (req, res) => {
+app.post("/api/media/delete", requireAdmin, (req, res) => {
   const { id } = req.body;
   if (!id) {
     return res.status(400).json({ error: "Id is required" });
@@ -623,12 +812,12 @@ app.post("/api/media/delete", (req, res) => {
 
 // ── DYNAMIC COUPONS API ──
 
-app.get("/api/coupons", (req, res) => {
+app.get("/api/coupons", requireAdmin, (req, res) => {
   const coupons = readJSONFile<any[]>(COUPONS_FILE, INITIAL_COUPONS);
   res.json(coupons);
 });
 
-app.post("/api/coupons", (req, res) => {
+app.post("/api/coupons", requireAdmin, (req, res) => {
   const coupon = req.body;
   if (!coupon.code) {
     return res.status(400).json({ error: "Coupon code is required" });
@@ -656,7 +845,7 @@ app.post("/api/coupons", (req, res) => {
   res.json({ status: "success", coupon: processedCoupon });
 });
 
-app.post("/api/coupons/delete", (req, res) => {
+app.post("/api/coupons/delete", requireAdmin, (req, res) => {
   const { code } = req.body;
   if (!code) {
     return res.status(400).json({ error: "Code is required" });
@@ -670,7 +859,7 @@ app.post("/api/coupons/delete", (req, res) => {
 
 app.post("/api/coupons/validate", (req, res) => {
   const { code, subtotal } = req.body;
-  if (!code) {
+  if (!isNonEmptyString(code, 64)) {
     return res.status(400).json({ error: "Code is required" });
   }
   

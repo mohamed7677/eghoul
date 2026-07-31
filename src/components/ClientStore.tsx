@@ -29,12 +29,11 @@ import { audioSynth } from "../utils/audio";
 import WolfLogo from "./WolfLogo";
 import HorrorSmokeOverlay from "./HorrorSmokeOverlay";
 import HorrorCountdownTimer from "./HorrorCountdownTimer";
+import { addLocalOrder, loadLocalOrders, saveLocalOrders } from "../utils/orderHistory";
 
 interface ClientStoreProps {
   soundOn: boolean;
   setSoundOn: (on: boolean) => void;
-  ordersHistory: Order[];
-  fetchOrdersHistory: () => void;
 }
 
 function MiniTimer({ endDate }: { endDate: string }) {
@@ -63,12 +62,27 @@ function MiniTimer({ endDate }: { endDate: string }) {
   return <span className="font-mono text-xs font-bold text-amber-500">{timeLeft}</span>;
 }
 
-export default function ClientStore({ 
-  soundOn, 
-  setSoundOn, 
-  ordersHistory, 
-  fetchOrdersHistory 
+export default function ClientStore({
+  soundOn,
+  setSoundOn
 }: ClientStoreProps) {
+  // Order history is kept per-device: the API never exposes other customers' orders.
+  const [ordersHistory, setOrdersHistory] = useState<Order[]>(() => loadLocalOrders());
+
+  const fetchOrdersHistory = () => {
+    const stored = loadLocalOrders();
+    Promise.all(
+      stored.map((order) =>
+        fetch(`/api/orders/${encodeURIComponent(order.orderId)}`)
+          .then((res) => (res.ok ? res.json() : null))
+          .then((data) => (data ? { ...order, ...data } : order))
+          .catch(() => order)
+      )
+    ).then((refreshed) => {
+      saveLocalOrders(refreshed);
+      setOrdersHistory(refreshed);
+    });
+  };
   // Status translation map
   const translatedStatus: Record<string, string> = {
     "New": "طلب جديد",
@@ -229,17 +243,6 @@ export default function ClientStore({
 
   // Load configuration, history, and catalog on mount
   useEffect(() => {
-    // Get apps script settings
-    fetch("/api/settings")
-      .then(res => res.json())
-      .then(data => {
-        if (data.googleAppsScriptUrl) {
-          setAppsScriptUrl(data.googleAppsScriptUrl);
-        }
-      })
-      .catch(err => console.error("Error fetching settings:", err));
-
-    // Fetch dynamic catalog
     fetchCatalog();
   }, []);
 
@@ -271,7 +274,7 @@ export default function ClientStore({
         })
         .then(data => {
           if (data && data.status !== activeTrackingOrder.status) {
-            setActiveTrackingOrder(data);
+            setActiveTrackingOrder({ ...activeTrackingOrder, ...data });
             showToast(`طقس كوزمي: تحديث حالة الطلب إلى [${translatedStatus[data.status] || data.status}]`, "info");
           }
         })
@@ -578,7 +581,7 @@ export default function ClientStore({
         setAppliedCoupon(null);
         setCouponCode("");
         setShowCartDrawer(false);
-        fetchOrdersHistory(); // refresh state
+        setOrdersHistory(addLocalOrder(orderData));
         
         // Final sound cue
         if (soundOn) {
@@ -828,10 +831,6 @@ export default function ClientStore({
                   <div className="flex justify-between items-center border-b border-charcoal/50 pb-2">
                     <span className="text-neutral-400">رقم الطلب (ORDER ID):</span>
                     <span className="font-bold text-bone-white text-glow-red">{searchResult.orderId}</span>
-                  </div>
-                  <div className="flex justify-between items-center">
-                    <span className="text-neutral-400">صاحب الطلب:</span>
-                    <span>{searchResult.name} ({searchResult.phone})</span>
                   </div>
                   <div className="flex justify-between items-center">
                     <span className="text-neutral-400">الحالة الحية:</span>

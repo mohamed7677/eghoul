@@ -3,6 +3,13 @@ import ClientStore from "./components/ClientStore";
 import AdminDashboard from "./components/AdminDashboard";
 import { Order } from "./types";
 import { audioSynth } from "./utils/audio";
+import {
+  ADMIN_UNAUTHORIZED_EVENT,
+  adminFetch,
+  clearAdminToken,
+  getAdminToken,
+  setAdminToken
+} from "./utils/adminApi";
 import { ShieldAlert, Key, Eye, EyeOff, Sparkles, LogIn, ChevronLeft } from "lucide-react";
 
 export default function App() {
@@ -14,9 +21,8 @@ export default function App() {
   const [soundOn, setSoundOn] = useState(false);
 
   // Secure isolation authentication state
-  const [isAdminAuthenticated, setIsAdminAuthenticated] = useState<boolean>(
-    () => sessionStorage.getItem("ghoul_admin_auth") === "true"
-  );
+  const [isAdminAuthenticated, setIsAdminAuthenticated] = useState<boolean>(() => !!getAdminToken());
+  const [isAuthenticating, setIsAuthenticating] = useState(false);
   const [adminPasscode, setAdminPasscode] = useState("");
   const [showPasscode, setShowPasscode] = useState(false);
   const [authError, setAuthError] = useState("");
@@ -35,8 +41,12 @@ export default function App() {
   }, []);
 
   const fetchOrdersHistory = () => {
-    fetch("/api/orders")
-      .then(res => res.json())
+    if (!getAdminToken()) {
+      setOrdersHistory([]);
+      return;
+    }
+    adminFetch("/api/orders")
+      .then(res => (res.ok ? res.json() : []))
       .then(data => {
         if (Array.isArray(data)) {
           setOrdersHistory(data);
@@ -46,30 +56,58 @@ export default function App() {
   };
 
   useEffect(() => {
-    fetchOrdersHistory();
+    if (isAdminAuthenticated) {
+      fetchOrdersHistory();
+    }
+  }, [isAdminAuthenticated]);
+
+  useEffect(() => {
+    const handleUnauthorized = () => {
+      setIsAdminAuthenticated(false);
+      setAuthError("انتهت صلاحية الجلسة، يرجى تسجيل الدخول مجدداً.");
+    };
+    window.addEventListener(ADMIN_UNAUTHORIZED_EVENT, handleUnauthorized);
+    return () => window.removeEventListener(ADMIN_UNAUTHORIZED_EVENT, handleUnauthorized);
   }, []);
 
-  const handleAdminLogin = (e: React.FormEvent) => {
+  const handleAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    // Accept standard test credentials or thematic codes matching the brand
-    if (adminPasscode === "666" || adminPasscode === "123456" || adminPasscode === "admin") {
-      setIsAdminAuthenticated(true);
-      sessionStorage.setItem("ghoul_admin_auth", "true");
-      setAuthError("");
-      if (soundOn) {
-        audioSynth.playSizzle();
+    setIsAuthenticating(true);
+    try {
+      const response = await fetch("/api/admin/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ passcode: adminPasscode })
+      });
+      if (response.ok) {
+        const data = await response.json();
+        setAdminToken(data.token);
+        setIsAdminAuthenticated(true);
+        setAdminPasscode("");
+        setAuthError("");
+        if (soundOn) {
+          audioSynth.playSizzle();
+        }
+      } else if (response.status === 429) {
+        setAuthError("محاولات كثيرة جداً! انتظر قليلاً قبل المحاولة مرة أخرى.");
+      } else if (response.status === 503) {
+        setAuthError("لم يتم ضبط رمز الدخول على الخادم (ADMIN_PASSCODE).");
+      } else {
+        setAuthError("الرمز غير صحيح! لم ترضَ عنك أرواح معبد الغول 💀");
+        if (soundOn) {
+          audioSynth.playGlitchSound();
+        }
       }
-    } else {
-      setAuthError("الرمز غير صحيح! لم ترضَ عنك أرواح معبد الغول 💀");
-      if (soundOn) {
-        audioSynth.playGlitchSound();
-      }
+    } catch (err) {
+      setAuthError("تعذر الاتصال بالخادم الرئيسي.");
+    } finally {
+      setIsAuthenticating(false);
     }
   };
 
   const handleAdminLogout = () => {
     setIsAdminAuthenticated(false);
-    sessionStorage.removeItem("ghoul_admin_auth");
+    clearAdminToken();
     setAdminPasscode("");
     
     // Navigate back to store
@@ -105,16 +143,6 @@ export default function App() {
               <p className="text-xs text-neutral-400">
                 هذه الصفحة منفصلة تماماً ومخصصة للمشرفين والمديرين لإدارة المبيعات وقاعدة البيانات. يرجى إثبات هويتك.
               </p>
-            </div>
-
-            {/* Credentials hint for trial / owner */}
-            <div className="bg-obsidian/80 border border-charcoal/80 p-3 rounded-xl text-center space-y-1">
-              <span className="text-[10px] text-neutral-500 block">رمز العبور السري الافتراضي للمعاينة:</span>
-              <div className="flex justify-center gap-1.5 font-mono text-xs font-bold text-burnt-copper">
-                <span>666</span>
-                <span className="text-neutral-600">أو</span>
-                <span>123456</span>
-              </div>
             </div>
 
             {/* Error Message */}
@@ -154,7 +182,8 @@ export default function App() {
 
               <button
                 type="submit"
-                className="w-full py-3.5 bg-gradient-to-r from-burnt-copper to-blood-red hover:from-burnt-copper/90 hover:to-blood-red text-bone-white font-black text-xs uppercase tracking-widest rounded-xl shadow-lg hover:shadow-blood-red/20 transition-all duration-300 flex items-center justify-center gap-2 cursor-pointer border border-blood-red/20"
+                disabled={isAuthenticating}
+                className="w-full py-3.5 disabled:opacity-60 bg-gradient-to-r from-burnt-copper to-blood-red hover:from-burnt-copper/90 hover:to-blood-red text-bone-white font-black text-xs uppercase tracking-widest rounded-xl shadow-lg hover:shadow-blood-red/20 transition-all duration-300 flex items-center justify-center gap-2 cursor-pointer border border-blood-red/20"
               >
                 <LogIn className="w-4 h-4" />
                 <span>تحقق وافتح البوابة الكبرى</span>
@@ -242,12 +271,7 @@ export default function App() {
   }
 
   return (
-    <ClientStore 
-      soundOn={soundOn} 
-      setSoundOn={setSoundOn} 
-      ordersHistory={ordersHistory} 
-      fetchOrdersHistory={fetchOrdersHistory} 
-    />
+    <ClientStore soundOn={soundOn} setSoundOn={setSoundOn} />
   );
 }
 
