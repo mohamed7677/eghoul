@@ -36,6 +36,7 @@ import {
 } from "lucide-react";
 
 import { MenuItem, Category, ExtraOption, MediaItem, Order, ProductVariant, Coupon } from "../types";
+import { apiPost, apiRequest, errorMessage } from "../utils/api";
 
 interface AdminDashboardProps {
   orders: Order[];
@@ -62,6 +63,8 @@ export default function AdminDashboard({
   const [mediaItems, setMediaItems] = useState<MediaItem[]>([]);
   const [coupons, setCoupons] = useState<Coupon[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   // Google Sheets integration state
   const [googleAppsScriptUrl, setGoogleAppsScriptUrl] = useState("");
@@ -106,39 +109,32 @@ export default function AdminDashboard({
     lowStockCount: 0
   });
 
+  // Reports a failed admin action to the operator instead of only the console.
+  const reportFailure = (context: string, err: unknown) => {
+    console.error(`${context}:`, err);
+    setActionError(`${context}: ${errorMessage(err)}`);
+  };
+
   // Load backend data
   const fetchAllAdminData = async () => {
     setIsLoading(true);
     try {
-      const [menuRes, catRes, extRes, medRes, coupRes, settingsRes] = await Promise.all([
-        fetch("/api/menu"),
-        fetch("/api/categories"),
-        fetch("/api/extras"),
-        fetch("/api/media"),
-        fetch("/api/coupons"),
-        fetch("/api/settings").catch(() => null)
+      const [menuData, catData, extData, medData, coupData, settingsData] = await Promise.all([
+        apiRequest<MenuItem[]>("/api/menu"),
+        apiRequest<Category[]>("/api/categories"),
+        apiRequest<ExtraOption[]>("/api/extras"),
+        apiRequest<MediaItem[]>("/api/media"),
+        apiRequest<Coupon[]>("/api/coupons"),
+        apiRequest<{ googleAppsScriptUrl?: string }>("/api/settings")
       ]);
-
-      const menuData = await menuRes.json();
-      const catData = await catRes.json();
-      const extData = await extRes.json();
-      const medData = await medRes.json();
-      const coupData = await coupRes.json();
 
       setMenuItems(menuData);
       setCategories(catData);
       setExtras(extData);
       setMediaItems(medData);
       setCoupons(coupData);
-
-      if (settingsRes) {
-        try {
-          const settingsData = await settingsRes.json();
-          setGoogleAppsScriptUrl(settingsData.googleAppsScriptUrl || "");
-        } catch (e) {
-          console.error("Error parsing settings data:", e);
-        }
-      }
+      setGoogleAppsScriptUrl(settingsData.googleAppsScriptUrl || "");
+      setLoadError(null);
 
       // Re-calculate stats
       calculateStats(menuData, catData, extData);
@@ -147,6 +143,7 @@ export default function AdminDashboard({
       onCatalogChange?.();
     } catch (err) {
       console.error("Error loading admin data:", err);
+      setLoadError(errorMessage(err));
     } finally {
       setIsLoading(false);
     }
@@ -191,18 +188,13 @@ export default function AdminDashboard({
 
     onPlaySound("fire");
     try {
-      const res = await fetch("/api/menu", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(editingItem)
-      });
-      if (res.ok) {
-        setShowItemModal(false);
-        setEditingItem(null);
-        fetchAllAdminData();
-      }
+      await apiPost("/api/menu", editingItem);
+      setActionError(null);
+      setShowItemModal(false);
+      setEditingItem(null);
+      fetchAllAdminData();
     } catch (err) {
-      console.error("Failed to save menu item:", err);
+      reportFailure("فشل حفظ الوجبة", err);
     }
   };
 
@@ -211,16 +203,11 @@ export default function AdminDashboard({
     if (!confirm("هل أنت متأكد من حذف هذه الوجبة نهائياً من سجلات الغول؟")) return;
     onPlaySound("skull");
     try {
-      const res = await fetch("/api/menu/delete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id })
-      });
-      if (res.ok) {
-        fetchAllAdminData();
-      }
+      await apiPost("/api/menu/delete", { id });
+      setActionError(null);
+      fetchAllAdminData();
     } catch (err) {
-      console.error("Failed to delete item:", err);
+      reportFailure("فشل حذف الوجبة", err);
     }
   };
 
@@ -228,16 +215,11 @@ export default function AdminDashboard({
   const handleDuplicateItem = async (id: string) => {
     onPlaySound("ember");
     try {
-      const res = await fetch("/api/menu/duplicate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id })
-      });
-      if (res.ok) {
-        fetchAllAdminData();
-      }
+      await apiPost("/api/menu/duplicate", { id });
+      setActionError(null);
+      fetchAllAdminData();
     } catch (err) {
-      console.error("Failed to duplicate item:", err);
+      reportFailure("فشل نسخ الوجبة", err);
     }
   };
 
@@ -246,16 +228,11 @@ export default function AdminDashboard({
     onPlaySound("click");
     const updated = { ...item, isArchived: !item.isArchived };
     try {
-      const res = await fetch("/api/menu", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(updated)
-      });
-      if (res.ok) {
-        fetchAllAdminData();
-      }
+      await apiPost("/api/menu", updated);
+      setActionError(null);
+      fetchAllAdminData();
     } catch (err) {
-      console.error("Failed to toggle archive status:", err);
+      reportFailure("فشل تغيير حالة الأرشفة", err);
     }
   };
 
@@ -265,18 +242,13 @@ export default function AdminDashboard({
     if (!editingCategory) return;
     onPlaySound("fire");
     try {
-      const res = await fetch("/api/categories", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(editingCategory)
-      });
-      if (res.ok) {
-        setShowCategoryModal(false);
-        setEditingCategory(null);
-        fetchAllAdminData();
-      }
+      await apiPost("/api/categories", editingCategory);
+      setActionError(null);
+      setShowCategoryModal(false);
+      setEditingCategory(null);
+      fetchAllAdminData();
     } catch (err) {
-      console.error("Failed to save category:", err);
+      reportFailure("فشل حفظ القسم", err);
     }
   };
 
@@ -289,16 +261,11 @@ export default function AdminDashboard({
     if (!confirm("هل أنت متأكد من حذف هذا القسم؟ لن يتم حذف المنتجات التابعة له ولكنها ستفقد تصنيفها.")) return;
     onPlaySound("skull");
     try {
-      const res = await fetch("/api/categories/delete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id })
-      });
-      if (res.ok) {
-        fetchAllAdminData();
-      }
+      await apiPost("/api/categories/delete", { id });
+      setActionError(null);
+      fetchAllAdminData();
     } catch (err) {
-      console.error("Failed to delete category:", err);
+      reportFailure("فشل حذف القسم", err);
     }
   };
 
@@ -308,18 +275,13 @@ export default function AdminDashboard({
     if (!editingExtra) return;
     onPlaySound("fire");
     try {
-      const res = await fetch("/api/extras", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(editingExtra)
-      });
-      if (res.ok) {
-        setShowExtraModal(false);
-        setEditingExtra(null);
-        fetchAllAdminData();
-      }
+      await apiPost("/api/extras", editingExtra);
+      setActionError(null);
+      setShowExtraModal(false);
+      setEditingExtra(null);
+      fetchAllAdminData();
     } catch (err) {
-      console.error("Failed to save extra option:", err);
+      reportFailure("فشل حفظ الإضافة", err);
     }
   };
 
@@ -328,16 +290,11 @@ export default function AdminDashboard({
     if (!confirm("هل أنت متأكد من حذف هذه الإضافة؟")) return;
     onPlaySound("skull");
     try {
-      const res = await fetch("/api/extras/delete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id })
-      });
-      if (res.ok) {
-        fetchAllAdminData();
-      }
+      await apiPost("/api/extras/delete", { id });
+      setActionError(null);
+      fetchAllAdminData();
     } catch (err) {
-      console.error("Failed to delete extra option:", err);
+      reportFailure("فشل حذف الإضافة", err);
     }
   };
 
@@ -347,18 +304,13 @@ export default function AdminDashboard({
     if (!editingCoupon) return;
     onPlaySound("fire");
     try {
-      const res = await fetch("/api/coupons", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(editingCoupon)
-      });
-      if (res.ok) {
-        setShowCouponModal(false);
-        setEditingCoupon(null);
-        fetchAllAdminData();
-      }
+      await apiPost("/api/coupons", editingCoupon);
+      setActionError(null);
+      setShowCouponModal(false);
+      setEditingCoupon(null);
+      fetchAllAdminData();
     } catch (err) {
-      console.error("Failed to save coupon:", err);
+      reportFailure("فشل حفظ كود الخصم", err);
     }
   };
 
@@ -367,16 +319,11 @@ export default function AdminDashboard({
     if (!confirm("هل أنت متأكد من حذف كود الخصم هذا نهائياً؟")) return;
     onPlaySound("skull");
     try {
-      const res = await fetch("/api/coupons/delete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code })
-      });
-      if (res.ok) {
-        fetchAllAdminData();
-      }
+      await apiPost("/api/coupons/delete", { code });
+      setActionError(null);
+      fetchAllAdminData();
     } catch (err) {
-      console.error("Failed to delete coupon:", err);
+      reportFailure("فشل حذف كود الخصم", err);
     }
   };
 
@@ -387,19 +334,11 @@ export default function AdminDashboard({
     setIsSavingSettings(true);
     setSettingsFeedback(null);
     try {
-      const res = await fetch("/api/settings", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ googleAppsScriptUrl })
-      });
-      if (res.ok) {
-        setSettingsFeedback({ message: "تم حفظ وتفعيل ربط جوجل شيت بنجاح! 🔥", type: "success" });
-      } else {
-        setSettingsFeedback({ message: "فشل حفظ الإعدادات، يرجى المحاولة مرة أخرى.", type: "error" });
-      }
+      await apiPost("/api/settings", { googleAppsScriptUrl });
+      setSettingsFeedback({ message: "تم حفظ وتفعيل ربط جوجل شيت بنجاح! 🔥", type: "success" });
     } catch (err) {
-      console.error(err);
-      setSettingsFeedback({ message: "حدث خطأ أثناء الاتصال بالخادم الرئيسي.", type: "error" });
+      console.error("Failed to save settings:", err);
+      setSettingsFeedback({ message: `فشل حفظ الإعدادات: ${errorMessage(err)}`, type: "error" });
     } finally {
       setIsSavingSettings(false);
     }
@@ -415,22 +354,20 @@ export default function AdminDashboard({
       onPlaySound("ember");
       const base64Url = reader.result as string;
       try {
-        const res = await fetch("/api/media/upload", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            name: file.name,
-            url: base64Url,
-            size: `${(file.size / 1024).toFixed(1)} KB`,
-            type: file.type
-          })
+        await apiPost("/api/media/upload", {
+          name: file.name,
+          url: base64Url,
+          size: `${(file.size / 1024).toFixed(1)} KB`,
+          type: file.type
         });
-        if (res.ok) {
-          fetchAllAdminData();
-        }
+        setActionError(null);
+        fetchAllAdminData();
       } catch (err) {
-        console.error("Failed to upload media:", err);
+        reportFailure("فشل رفع الصورة", err);
       }
+    };
+    reader.onerror = () => {
+      reportFailure("فشل قراءة ملف الصورة", reader.error);
     };
     reader.readAsDataURL(file);
   };
@@ -439,16 +376,11 @@ export default function AdminDashboard({
     if (!confirm("هل أنت متأكد من حذف هذه الصورة من مكتبة الوسائط؟")) return;
     onPlaySound("skull");
     try {
-      const res = await fetch("/api/media/delete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id })
-      });
-      if (res.ok) {
-        fetchAllAdminData();
-      }
+      await apiPost("/api/media/delete", { id });
+      setActionError(null);
+      fetchAllAdminData();
     } catch (err) {
-      console.error("Failed to delete media item:", err);
+      reportFailure("فشل حذف الصورة", err);
     }
   };
 
@@ -483,19 +415,14 @@ export default function AdminDashboard({
     onPlaySound("click");
     const updated = { ...item, availability: status };
     try {
-      const res = await fetch("/api/menu", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(updated)
-      });
-      if (res.ok) {
-        setMenuItems(prev => prev.map(m => m.id === item.id ? { ...m, availability: status } : m));
-        // Re-calc dynamic stats
-        const updatedList = menuItems.map(m => m.id === item.id ? { ...m, availability: status } : m);
-        calculateStats(updatedList, categories, extras);
-      }
+      await apiPost("/api/menu", updated);
+      setActionError(null);
+      setMenuItems(prev => prev.map(m => m.id === item.id ? { ...m, availability: status } : m));
+      // Re-calc dynamic stats
+      const updatedList = menuItems.map(m => m.id === item.id ? { ...m, availability: status } : m);
+      calculateStats(updatedList, categories, extras);
     } catch (err) {
-      console.error("Failed to toggle stock status:", err);
+      reportFailure("فشل تحديث حالة المخزون", err);
     }
   };
 
@@ -512,6 +439,41 @@ export default function AdminDashboard({
 
   return (
     <div className="space-y-8 text-right font-sans" id="admin-dashboard-root">
+      {/* Data loading / action failures surfaced to the operator */}
+      {(loadError || actionError) && (
+        <div className="space-y-2">
+          {loadError && (
+            <div className="p-4 bg-blood-red/15 border border-blood-red/40 rounded-2xl text-xs font-bold text-blood-red flex items-center justify-between gap-3">
+              <span className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>تعذر تحميل بيانات لوحة التحكم: {loadError}</span>
+              </span>
+              <button
+                onClick={() => fetchAllAdminData()}
+                className="px-3 py-1.5 bg-blood-red/20 hover:bg-blood-red/30 border border-blood-red/40 rounded-lg cursor-pointer flex items-center gap-1.5 shrink-0"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>إعادة المحاولة</span>
+              </button>
+            </div>
+          )}
+          {actionError && (
+            <div className="p-4 bg-blood-red/15 border border-blood-red/40 rounded-2xl text-xs font-bold text-blood-red flex items-center justify-between gap-3">
+              <span className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{actionError}</span>
+              </span>
+              <button
+                onClick={() => setActionError(null)}
+                className="p-1.5 bg-blood-red/20 hover:bg-blood-red/30 border border-blood-red/40 rounded-lg cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Dynamic Burning Header Panel */}
       <div className="relative rounded-3xl overflow-hidden bg-gradient-to-br from-smoky-gray to-obsidian border border-charcoal/80 p-6 flex flex-col md:flex-row justify-between items-center gap-6 shadow-2xl">
         <div className="absolute top-0 right-10 w-40 h-[2px] bg-gradient-to-r from-blood-red via-burnt-copper to-transparent" />
