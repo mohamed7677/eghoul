@@ -26,6 +26,9 @@ import { motion, AnimatePresence } from "motion/react";
 import { MENU_ITEMS, EXTRA_OPTIONS, DEFAULT_CATEGORIES } from "../data";
 import { MenuItem, ExtraOption, CartItem, Order, Category, ProductVariant } from "../types";
 import { audioSynth } from "../utils/audio";
+import { getJSON, postJSON } from "../utils/api";
+import { getCouponDiscountAmount, getDiscountedPrice } from "../utils/pricing";
+import { formatArabicDuration, secondsUntil } from "../utils/time";
 import WolfLogo from "./WolfLogo";
 import HorrorSmokeOverlay from "./HorrorSmokeOverlay";
 import HorrorCountdownTimer from "./HorrorCountdownTimer";
@@ -42,17 +45,8 @@ function MiniTimer({ endDate }: { endDate: string }) {
 
   useEffect(() => {
     const calculate = () => {
-      const diff = new Date(endDate).getTime() - Date.now();
-      if (diff <= 0) {
-        setTimeLeft("انتهى العرض");
-        return;
-      }
-      const hours = Math.floor(diff / (1000 * 60 * 60));
-      const mins = Math.floor((diff / (1000 * 60)) % 60);
-      const secs = Math.floor((diff / 1000) % 60);
-      
-      const hrStr = hours > 0 ? `${hours}س ` : "";
-      setTimeLeft(`${hrStr}${mins}د ${secs}ث`);
+      const remaining = secondsUntil(endDate);
+      setTimeLeft(remaining <= 0 ? "انتهى العرض" : formatArabicDuration(remaining));
     };
 
     calculate();
@@ -85,19 +79,6 @@ export default function ClientStore({
   // Dynamic Size/Variant selection states
   const [selectedVariants, setSelectedVariants] = useState<Record<string, ProductVariant>>({});
   const [activeVariant, setActiveVariant] = useState<ProductVariant | null>(null);
-
-  // Price & Discount calculation helper
-  const calculateItemPrice = (item: MenuItem, variant: ProductVariant | null) => {
-    const basePrice = variant ? variant.price : item.price;
-    const hasDiscount = item.discount && item.discount.isActive;
-    if (!hasDiscount) return basePrice;
-    
-    if (item.discount!.type === "percentage") {
-      return basePrice * (1 - item.discount!.value / 100);
-    } else {
-      return Math.max(0, basePrice - item.discount!.value);
-    }
-  };
 
   // Cosmic Horror Quiz Setup
   const quizQuestions = [
@@ -230,8 +211,7 @@ export default function ClientStore({
   // Load configuration, history, and catalog on mount
   useEffect(() => {
     // Get apps script settings
-    fetch("/api/settings")
-      .then(res => res.json())
+    getJSON<{ googleAppsScriptUrl?: string }>("/api/settings")
       .then(data => {
         if (data.googleAppsScriptUrl) {
           setAppsScriptUrl(data.googleAppsScriptUrl);
@@ -245,9 +225,9 @@ export default function ClientStore({
 
   const fetchCatalog = () => {
     Promise.all([
-      fetch("/api/menu").then(res => res.json()),
-      fetch("/api/categories").then(res => res.json()),
-      fetch("/api/extras").then(res => res.json())
+      getJSON<MenuItem[]>("/api/menu"),
+      getJSON<Category[]>("/api/categories"),
+      getJSON<ExtraOption[]>("/api/extras")
     ])
       .then(([menuData, catData, extData]) => {
         if (Array.isArray(menuData)) setDynamicMenu(menuData);
@@ -264,11 +244,7 @@ export default function ClientStore({
     if (!activeTrackingOrder) return;
 
     const interval = setInterval(() => {
-      fetch(`/api/orders/${activeTrackingOrder.orderId}`)
-        .then(res => {
-          if (res.ok) return res.json();
-          throw new Error("Polling error");
-        })
+      getJSON<Order>(`/api/orders/${activeTrackingOrder.orderId}`)
         .then(data => {
           if (data && data.status !== activeTrackingOrder.status) {
             setActiveTrackingOrder(data);
@@ -338,7 +314,7 @@ export default function ClientStore({
       setCart(updatedCart);
     } else {
       // Calculate active price using selected variant
-      const itemPrice = calculateItemPrice(customizingItem, activeVariant);
+      const itemPrice = getDiscountedPrice(customizingItem, activeVariant);
 
       const newCartItem: CartItem = {
         id: uniqueId,
@@ -387,7 +363,7 @@ export default function ClientStore({
       setCart(updatedCart);
     } else {
       // Calculate active price using selected variant
-      const itemPrice = calculateItemPrice(item, currentVariant);
+      const itemPrice = getDiscountedPrice(item, currentVariant);
 
       const newCartItem: CartItem = {
         id: uniqueId,
@@ -449,14 +425,7 @@ export default function ClientStore({
     return dineInType === "delivery" ? 40.00 : 0; // 40 ج.م توصيل فرسان الغول
   };
 
-  const getDiscountAmount = () => {
-    if (!appliedCoupon) return 0;
-    if (appliedCoupon.type === "percentage") {
-      return (getSubtotal() * appliedCoupon.value) / 100;
-    } else {
-      return Math.min(appliedCoupon.value, getSubtotal());
-    }
-  };
+  const getDiscountAmount = () => getCouponDiscountAmount(appliedCoupon, getSubtotal());
 
   const handleValidateCoupon = async () => {
     if (!couponCode.trim()) {
@@ -466,13 +435,11 @@ export default function ClientStore({
     setIsValidatingCoupon(true);
     setCouponError("");
     try {
-      const res = await fetch("/api/coupons/validate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code: couponCode, subtotal: getSubtotal() })
+      const { ok, data } = await postJSON<any>("/api/coupons/validate", {
+        code: couponCode,
+        subtotal: getSubtotal()
       });
-      const data = await res.json();
-      if (res.ok) {
+      if (ok) {
         setAppliedCoupon(data.coupon);
         if (soundOn) {
           audioSynth.playSizzle();
@@ -506,12 +473,8 @@ export default function ClientStore({
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      const response = await fetch("/api/settings", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ googleAppsScriptUrl: appsScriptUrl })
-      });
-      if (response.ok) {
+      const { ok } = await postJSON("/api/settings", { googleAppsScriptUrl: appsScriptUrl });
+      if (ok) {
         showToast("تم حفظ وتحديث رابط السجلات بنجاح!", "success");
         setShowConfigModal(false);
       } else {
@@ -559,14 +522,9 @@ export default function ClientStore({
         totalPrice: getTotalPrice().toFixed(2)
       };
 
-      const response = await fetch("/api/orders", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
+      const { ok, data: orderData } = await postJSON<Order>("/api/orders", payload);
 
-      if (response.ok) {
-        const orderData = await response.json();
+      if (ok) {
         setConfirmedOrder(orderData);
         setActiveTrackingOrder(orderData);
         // Clear cart & input states
@@ -609,11 +567,7 @@ export default function ClientStore({
     }
 
     const trimmedId = searchOrderId.trim().toUpperCase();
-    fetch(`/api/orders/${trimmedId}`)
-      .then(res => {
-        if (!res.ok) throw new Error("Ritual not found.");
-        return res.json();
-      })
+    getJSON<Order>(`/api/orders/${trimmedId}`)
       .then(data => {
         setSearchResult(data);
         setActiveTrackingOrder(data);
@@ -907,11 +861,7 @@ export default function ClientStore({
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                     {filteredMenuItems.map((item) => {
                       const hasDiscount = item.discount && item.discount.isActive;
-                      const discountedPrice = hasDiscount
-                        ? item.discount!.type === "percentage"
-                          ? item.price * (1 - item.discount!.value / 100)
-                          : item.price - item.discount!.value
-                        : item.price;
+                      const discountedPrice = getDiscountedPrice(item);
 
                       const isOutOfStock = item.availability === "out-of-stock";
 
@@ -1057,11 +1007,7 @@ export default function ClientStore({
                             {(() => {
                               const currentVariant = selectedVariants[item.id] || (item.variants && item.variants.length > 0 ? item.variants[0] : null);
                               const basePrice = currentVariant ? currentVariant.price : item.price;
-                              const currentDiscountedPrice = hasDiscount
-                                ? item.discount!.type === "percentage"
-                                  ? basePrice * (1 - item.discount!.value / 100)
-                                  : basePrice - item.discount!.value
-                                : basePrice;
+                              const currentDiscountedPrice = getDiscountedPrice(item, currentVariant);
 
                               return (
                                 <div className="flex items-center justify-between pt-2 border-t border-charcoal/40">
@@ -1721,7 +1667,7 @@ export default function ClientStore({
                 <div className="flex flex-col">
                   <span className="text-neutral-500 text-[10px]">السعر الإجمالي للقطعة:</span>
                   <span className="font-mono text-base font-black text-burnt-copper">
-                    {calculateItemPrice(customizingItem, activeVariant)} ج.م
+                    {getDiscountedPrice(customizingItem, activeVariant)} ج.م
                   </span>
                 </div>
                 

@@ -36,6 +36,8 @@ import {
 } from "lucide-react";
 
 import { MenuItem, Category, ExtraOption, MediaItem, Order, ProductVariant, Coupon } from "../types";
+import { getJSON, postJSON } from "../utils/api";
+import { getDiscountedPrice } from "../utils/pricing";
 
 interface AdminDashboardProps {
   orders: Order[];
@@ -110,20 +112,14 @@ export default function AdminDashboard({
   const fetchAllAdminData = async () => {
     setIsLoading(true);
     try {
-      const [menuRes, catRes, extRes, medRes, coupRes, settingsRes] = await Promise.all([
-        fetch("/api/menu"),
-        fetch("/api/categories"),
-        fetch("/api/extras"),
-        fetch("/api/media"),
-        fetch("/api/coupons"),
-        fetch("/api/settings").catch(() => null)
+      const [menuData, catData, extData, medData, coupData, settingsData] = await Promise.all([
+        getJSON<MenuItem[]>("/api/menu"),
+        getJSON<Category[]>("/api/categories"),
+        getJSON<ExtraOption[]>("/api/extras"),
+        getJSON<MediaItem[]>("/api/media"),
+        getJSON<Coupon[]>("/api/coupons"),
+        getJSON<{ googleAppsScriptUrl?: string }>("/api/settings").catch(() => null)
       ]);
-
-      const menuData = await menuRes.json();
-      const catData = await catRes.json();
-      const extData = await extRes.json();
-      const medData = await medRes.json();
-      const coupData = await coupRes.json();
 
       setMenuItems(menuData);
       setCategories(catData);
@@ -131,13 +127,8 @@ export default function AdminDashboard({
       setMediaItems(medData);
       setCoupons(coupData);
 
-      if (settingsRes) {
-        try {
-          const settingsData = await settingsRes.json();
-          setGoogleAppsScriptUrl(settingsData.googleAppsScriptUrl || "");
-        } catch (e) {
-          console.error("Error parsing settings data:", e);
-        }
+      if (settingsData) {
+        setGoogleAppsScriptUrl(settingsData.googleAppsScriptUrl || "");
       }
 
       // Re-calculate stats
@@ -184,100 +175,69 @@ export default function AdminDashboard({
     });
   };
 
+  // Shared write path: play a cue, post the payload and refresh the dashboard.
+  const saveAndRefresh = async (
+    url: string,
+    body: unknown,
+    options: { sound: "click" | "skull" | "ember" | "fire"; errorLabel: string; onSuccess?: () => void }
+  ) => {
+    onPlaySound(options.sound);
+    try {
+      const { ok } = await postJSON(url, body);
+      if (ok) {
+        options.onSuccess?.();
+        fetchAllAdminData();
+      }
+    } catch (err) {
+      console.error(options.errorLabel, err);
+    }
+  };
+
   // ── SAVE MENU ITEM ──
   const handleSaveItem = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingItem) return;
-
-    onPlaySound("fire");
-    try {
-      const res = await fetch("/api/menu", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(editingItem)
-      });
-      if (res.ok) {
+    await saveAndRefresh("/api/menu", editingItem, {
+      sound: "fire",
+      errorLabel: "Failed to save menu item:",
+      onSuccess: () => {
         setShowItemModal(false);
         setEditingItem(null);
-        fetchAllAdminData();
       }
-    } catch (err) {
-      console.error("Failed to save menu item:", err);
-    }
+    });
   };
 
   // ── DELETE MENU ITEM ──
   const handleDeleteItem = async (id: string) => {
     if (!confirm("هل أنت متأكد من حذف هذه الوجبة نهائياً من سجلات الغول؟")) return;
-    onPlaySound("skull");
-    try {
-      const res = await fetch("/api/menu/delete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id })
-      });
-      if (res.ok) {
-        fetchAllAdminData();
-      }
-    } catch (err) {
-      console.error("Failed to delete item:", err);
-    }
+    await saveAndRefresh("/api/menu/delete", { id }, { sound: "skull", errorLabel: "Failed to delete item:" });
   };
 
   // ── DUPLICATE MENU ITEM ──
   const handleDuplicateItem = async (id: string) => {
-    onPlaySound("ember");
-    try {
-      const res = await fetch("/api/menu/duplicate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id })
-      });
-      if (res.ok) {
-        fetchAllAdminData();
-      }
-    } catch (err) {
-      console.error("Failed to duplicate item:", err);
-    }
+    await saveAndRefresh("/api/menu/duplicate", { id }, { sound: "ember", errorLabel: "Failed to duplicate item:" });
   };
 
   // ── ARCHIVE / RESTORE ITEM ──
   const handleToggleArchiveItem = async (item: MenuItem) => {
-    onPlaySound("click");
-    const updated = { ...item, isArchived: !item.isArchived };
-    try {
-      const res = await fetch("/api/menu", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(updated)
-      });
-      if (res.ok) {
-        fetchAllAdminData();
-      }
-    } catch (err) {
-      console.error("Failed to toggle archive status:", err);
-    }
+    await saveAndRefresh("/api/menu", { ...item, isArchived: !item.isArchived }, {
+      sound: "click",
+      errorLabel: "Failed to toggle archive status:"
+    });
   };
 
   // ── SAVE CATEGORY ──
   const handleSaveCategory = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingCategory) return;
-    onPlaySound("fire");
-    try {
-      const res = await fetch("/api/categories", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(editingCategory)
-      });
-      if (res.ok) {
+    await saveAndRefresh("/api/categories", editingCategory, {
+      sound: "fire",
+      errorLabel: "Failed to save category:",
+      onSuccess: () => {
         setShowCategoryModal(false);
         setEditingCategory(null);
-        fetchAllAdminData();
       }
-    } catch (err) {
-      console.error("Failed to save category:", err);
-    }
+    });
   };
 
   // ── DELETE CATEGORY ──
@@ -287,97 +247,47 @@ export default function AdminDashboard({
       return;
     }
     if (!confirm("هل أنت متأكد من حذف هذا القسم؟ لن يتم حذف المنتجات التابعة له ولكنها ستفقد تصنيفها.")) return;
-    onPlaySound("skull");
-    try {
-      const res = await fetch("/api/categories/delete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id })
-      });
-      if (res.ok) {
-        fetchAllAdminData();
-      }
-    } catch (err) {
-      console.error("Failed to delete category:", err);
-    }
+    await saveAndRefresh("/api/categories/delete", { id }, { sound: "skull", errorLabel: "Failed to delete category:" });
   };
 
   // ── SAVE EXTRA OPTION ──
   const handleSaveExtra = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingExtra) return;
-    onPlaySound("fire");
-    try {
-      const res = await fetch("/api/extras", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(editingExtra)
-      });
-      if (res.ok) {
+    await saveAndRefresh("/api/extras", editingExtra, {
+      sound: "fire",
+      errorLabel: "Failed to save extra option:",
+      onSuccess: () => {
         setShowExtraModal(false);
         setEditingExtra(null);
-        fetchAllAdminData();
       }
-    } catch (err) {
-      console.error("Failed to save extra option:", err);
-    }
+    });
   };
 
   // ── DELETE EXTRA OPTION ──
   const handleDeleteExtra = async (id: string) => {
     if (!confirm("هل أنت متأكد من حذف هذه الإضافة؟")) return;
-    onPlaySound("skull");
-    try {
-      const res = await fetch("/api/extras/delete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id })
-      });
-      if (res.ok) {
-        fetchAllAdminData();
-      }
-    } catch (err) {
-      console.error("Failed to delete extra option:", err);
-    }
+    await saveAndRefresh("/api/extras/delete", { id }, { sound: "skull", errorLabel: "Failed to delete extra option:" });
   };
 
   // ── SAVE COUPON ──
   const handleSaveCoupon = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingCoupon) return;
-    onPlaySound("fire");
-    try {
-      const res = await fetch("/api/coupons", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(editingCoupon)
-      });
-      if (res.ok) {
+    await saveAndRefresh("/api/coupons", editingCoupon, {
+      sound: "fire",
+      errorLabel: "Failed to save coupon:",
+      onSuccess: () => {
         setShowCouponModal(false);
         setEditingCoupon(null);
-        fetchAllAdminData();
       }
-    } catch (err) {
-      console.error("Failed to save coupon:", err);
-    }
+    });
   };
 
   // ── DELETE COUPON ──
   const handleDeleteCoupon = async (code: string) => {
     if (!confirm("هل أنت متأكد من حذف كود الخصم هذا نهائياً؟")) return;
-    onPlaySound("skull");
-    try {
-      const res = await fetch("/api/coupons/delete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code })
-      });
-      if (res.ok) {
-        fetchAllAdminData();
-      }
-    } catch (err) {
-      console.error("Failed to delete coupon:", err);
-    }
+    await saveAndRefresh("/api/coupons/delete", { code }, { sound: "skull", errorLabel: "Failed to delete coupon:" });
   };
 
   // ── SAVE GOOGLE SHEETS SETTINGS ──
@@ -387,12 +297,8 @@ export default function AdminDashboard({
     setIsSavingSettings(true);
     setSettingsFeedback(null);
     try {
-      const res = await fetch("/api/settings", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ googleAppsScriptUrl })
-      });
-      if (res.ok) {
+      const { ok } = await postJSON("/api/settings", { googleAppsScriptUrl });
+      if (ok) {
         setSettingsFeedback({ message: "تم حفظ وتفعيل ربط جوجل شيت بنجاح! 🔥", type: "success" });
       } else {
         setSettingsFeedback({ message: "فشل حفظ الإعدادات، يرجى المحاولة مرة أخرى.", type: "error" });
@@ -412,44 +318,23 @@ export default function AdminDashboard({
 
     const reader = new FileReader();
     reader.onload = async () => {
-      onPlaySound("ember");
-      const base64Url = reader.result as string;
-      try {
-        const res = await fetch("/api/media/upload", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            name: file.name,
-            url: base64Url,
-            size: `${(file.size / 1024).toFixed(1)} KB`,
-            type: file.type
-          })
-        });
-        if (res.ok) {
-          fetchAllAdminData();
-        }
-      } catch (err) {
-        console.error("Failed to upload media:", err);
-      }
+      await saveAndRefresh(
+        "/api/media/upload",
+        {
+          name: file.name,
+          url: reader.result as string,
+          size: `${(file.size / 1024).toFixed(1)} KB`,
+          type: file.type
+        },
+        { sound: "ember", errorLabel: "Failed to upload media:" }
+      );
     };
     reader.readAsDataURL(file);
   };
 
   const handleDeleteMedia = async (id: string) => {
     if (!confirm("هل أنت متأكد من حذف هذه الصورة من مكتبة الوسائط؟")) return;
-    onPlaySound("skull");
-    try {
-      const res = await fetch("/api/media/delete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id })
-      });
-      if (res.ok) {
-        fetchAllAdminData();
-      }
-    } catch (err) {
-      console.error("Failed to delete media item:", err);
-    }
+    await saveAndRefresh("/api/media/delete", { id }, { sound: "skull", errorLabel: "Failed to delete media item:" });
   };
 
   // Helper to open media selector for a specific field
@@ -481,14 +366,9 @@ export default function AdminDashboard({
   // ── QUICK STOCK TOGGLE ──
   const handleQuickStockToggle = async (item: MenuItem, status: "in-stock" | "out-of-stock" | "low-stock") => {
     onPlaySound("click");
-    const updated = { ...item, availability: status };
     try {
-      const res = await fetch("/api/menu", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(updated)
-      });
-      if (res.ok) {
+      const { ok } = await postJSON("/api/menu", { ...item, availability: status });
+      if (ok) {
         setMenuItems(prev => prev.map(m => m.id === item.id ? { ...m, availability: status } : m));
         // Re-calc dynamic stats
         const updatedList = menuItems.map(m => m.id === item.id ? { ...m, availability: status } : m);
@@ -814,13 +694,8 @@ export default function AdminDashboard({
                 return matchesSearch && matchesCategory && matchesArchive;
               })
               .map((item) => {
-                // Determine if item has discount
                 const hasDiscount = item.discount && item.discount.isActive;
-                const discountPrice = hasDiscount
-                  ? item.discount!.type === "percentage"
-                    ? item.price * (1 - item.discount!.value / 100)
-                    : item.price - item.discount!.value
-                  : item.price;
+                const discountPrice = getDiscountedPrice(item);
 
                 return (
                   <div
