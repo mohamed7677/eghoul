@@ -2,6 +2,14 @@ import express from "express";
 import path from "path";
 import fs from "fs";
 import { createServer as createViteServer } from "vite";
+import { applyDiscountExpiry, sortByDisplayOrder } from "./src/utils/discounts";
+import {
+  formatOrderItems,
+  generateOrderId,
+  normalizeCoupon,
+  sortOrdersByNewest,
+  validateCoupon
+} from "./src/utils/orders";
 
 const app = express();
 const PORT = 3000;
@@ -255,42 +263,7 @@ if (!fs.existsSync(COUPONS_FILE)) writeJSONFile(COUPONS_FILE, INITIAL_COUPONS);
 
 // Helper to check and expire discounts automatically
 function checkAndExpireDiscounts(items: any[]): any[] {
-  const now = new Date();
-  let modified = false;
-  
-  const updatedItems = items.map(item => {
-    if (item.discount && item.discount.isActive) {
-      // Check date constraints if defined
-      if (item.discount.endDate) {
-        const end = new Date(item.discount.endDate);
-        if (now > end) {
-          modified = true;
-          return {
-            ...item,
-            discount: {
-              ...item.discount,
-              isActive: false
-            }
-          };
-        }
-      }
-      if (item.discount.startDate) {
-        const start = new Date(item.discount.startDate);
-        if (now < start) {
-          modified = true;
-          return {
-            ...item,
-            discount: {
-              ...item.discount,
-              isActive: false // not yet active
-            }
-          };
-        }
-      }
-    }
-    return item;
-  });
-
+  const { items: updatedItems, modified } = applyDiscountExpiry(items);
   if (modified) {
     writeJSONFile(MENU_FILE, updatedItems);
   }
@@ -318,10 +291,7 @@ app.post("/api/settings", (req, res) => {
 // 3. Get all orders
 app.get("/api/orders", (req, res) => {
   const orders = readJSONFile(ORDERS_FILE, []);
-  const sortedOrders = [...orders].sort(
-    (a: any, b: any) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
-  );
-  res.json(sortedOrders);
+  res.json(sortOrdersByNewest(orders as any[]));
 });
 
 // 4. Get order by ID
@@ -354,7 +324,7 @@ app.post("/api/orders/update-status", (req, res) => {
   const settings = readJSONFile(SETTINGS_FILE, { googleAppsScriptUrl: "" });
   if (settings.googleAppsScriptUrl) {
     const order = orders[index];
-    const itemsStr = order.items.map((i: any) => `${i.quantity}x ${i.name}`).join(", ");
+    const itemsStr = formatOrderItems(order.items);
     const extrasStr = order.extras.join(", ");
     
     fetch(settings.googleAppsScriptUrl, {
@@ -385,9 +355,7 @@ app.post("/api/orders", async (req, res) => {
     return res.status(400).json({ error: "Name, phone, and items are required" });
   }
   
-  const randomDigits = Math.floor(1000 + Math.random() * 9000);
-  const randomChars = "XYZKMR".charAt(Math.floor(Math.random() * 6));
-  const orderId = `GHL-${randomDigits}-${randomChars}`;
+  const orderId = generateOrderId();
   
   const newOrder = {
     orderId,
@@ -407,7 +375,7 @@ app.post("/api/orders", async (req, res) => {
   
   const settings = readJSONFile(SETTINGS_FILE, { googleAppsScriptUrl: "" });
   if (settings.googleAppsScriptUrl) {
-    const itemsStr = items.map((i: any) => `${i.quantity}x ${i.name}`).join(", ");
+    const itemsStr = formatOrderItems(items);
     const extrasStr = (extras || []).join(", ");
     
     fetch(settings.googleAppsScriptUrl, {
@@ -437,9 +405,7 @@ app.post("/api/orders", async (req, res) => {
 app.get("/api/menu", (req, res) => {
   let menu = readJSONFile<any[]>(MENU_FILE, INITIAL_MENU);
   menu = checkAndExpireDiscounts(menu);
-  // Sort by displayOrder ascending
-  const sortedMenu = [...menu].sort((a, b) => (a.displayOrder || 0) - (b.displayOrder || 0));
-  res.json(sortedMenu);
+  res.json(sortByDisplayOrder(menu));
 });
 
 app.post("/api/menu", (req, res) => {
@@ -506,8 +472,7 @@ app.post("/api/menu/duplicate", (req, res) => {
 
 app.get("/api/categories", (req, res) => {
   const categories = readJSONFile<any[]>(CATEGORIES_FILE, INITIAL_CATEGORIES);
-  const sorted = [...categories].sort((a, b) => (a.displayOrder || 0) - (b.displayOrder || 0));
-  res.json(sorted);
+  res.json(sortByDisplayOrder(categories));
 });
 
 app.post("/api/categories", (req, res) => {
@@ -637,14 +602,7 @@ app.post("/api/coupons", (req, res) => {
   const coupons = readJSONFile<any[]>(COUPONS_FILE, INITIAL_COUPONS);
   const index = coupons.findIndex((c) => c.code.toUpperCase() === coupon.code.toUpperCase());
   
-  const processedCoupon = {
-    code: coupon.code.toUpperCase(),
-    type: coupon.type || "percentage",
-    value: parseFloat(coupon.value) || 0,
-    minOrder: parseFloat(coupon.minOrder) || 0,
-    isActive: coupon.isActive !== false,
-    description: coupon.description || ""
-  };
+  const processedCoupon = normalizeCoupon(coupon);
 
   if (index === -1) {
     coupons.push(processedCoupon);
@@ -675,19 +633,19 @@ app.post("/api/coupons/validate", (req, res) => {
   }
   
   const coupons = readJSONFile<any[]>(COUPONS_FILE, INITIAL_COUPONS);
-  const coupon = coupons.find((c) => c.code.toUpperCase() === code.toUpperCase() && c.isActive);
-  
-  if (!coupon) {
+  const result = validateCoupon(coupons, code, subtotal);
+
+  if (result.status === "not-found") {
     return res.status(404).json({ error: "كود الخصم غير موجود أو انتهت صلاحيته 💀" });
   }
-  
-  if (subtotal < coupon.minOrder) {
-    return res.status(400).json({ 
-      error: `الحد الأدنى لاستخدام هذا الميثاق هو ${coupon.minOrder} ج.م. قيمة وليمتك الحالية ${subtotal} ج.م.` 
+
+  if (result.status === "below-minimum") {
+    return res.status(400).json({
+      error: `الحد الأدنى لاستخدام هذا الميثاق هو ${result.coupon.minOrder} ج.م. قيمة وليمتك الحالية ${subtotal} ج.م.`
     });
   }
-  
-  res.json({ status: "success", coupon });
+
+  res.json({ status: "success", coupon: result.coupon });
 });
 
 
