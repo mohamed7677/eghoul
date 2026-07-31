@@ -3,6 +3,7 @@ import ClientStore from "./components/ClientStore";
 import AdminDashboard from "./components/AdminDashboard";
 import { Order } from "./types";
 import { audioSynth } from "./utils/audio";
+import { getJSON } from "./utils/api";
 import { ShieldAlert, Key, Eye, EyeOff, Sparkles, LogIn, ChevronLeft } from "lucide-react";
 
 export default function App() {
@@ -35,8 +36,7 @@ export default function App() {
   }, []);
 
   const fetchOrdersHistory = () => {
-    fetch("/api/orders")
-      .then(res => res.json())
+    getJSON<Order[]>("/api/orders")
       .then(data => {
         if (Array.isArray(data)) {
           setOrdersHistory(data);

@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { motion } from "motion/react";
 import { Timer, Skull, Flame, Hourglass } from "lucide-react";
+import { formatClock } from "../utils/time";
 
 interface HorrorCountdownTimerProps {
   initialMinutes?: number;
@@ -38,13 +39,6 @@ export default function HorrorCountdownTimer({
 
     return () => clearInterval(timer);
   }, [secondsLeft, onComplete]);
-
-  // Format MM:SS
-  const formatTime = (secs: number) => {
-    const mins = Math.floor(secs / 60);
-    const remainingSecs = secs % 60;
-    return `${mins.toString().padStart(2, "0")}:${remainingSecs.toString().padStart(2, "0")}`;
-  };
 
   // Get current cooking status text based on time left
   const getStageMessage = () => {
@@ -118,7 +112,7 @@ export default function HorrorCountdownTimer({
               transition={{ duration: 1, repeat: Infinity, ease: "easeInOut" }}
               className="text-2xl font-black text-bone-white font-mono tracking-wider text-glow-red"
             >
-              {formatTime(secondsLeft)}
+              {formatClock(secondsLeft)}
             </motion.span>
             <span className="text-[8px] uppercase tracking-widest text-neutral-500 mt-1 flex items-center gap-0.5">
               <Hourglass className="w-2.5 h-2.5 text-burnt-copper animate-spin" /> دقيقة : ثانية
