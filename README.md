@@ -16,5 +16,8 @@ View your app in AI Studio: https://ai.studio/apps/f136551b-77cb-4720-8a41-a11e7
 1. Install dependencies:
    `npm install`
 2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
+3. Set `ADMIN_PASSCODE` (required to log into `/admin`) and `ADMIN_SESSION_SECRET` in
+   [.env.local](.env.local). See [.env.example](.env.example). Without `ADMIN_PASSCODE`
+   the admin dashboard and every admin API stay disabled.
+4. Run the app:
    `npm run dev`

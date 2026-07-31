@@ -36,6 +36,7 @@ import {
 } from "lucide-react";
 
 import { MenuItem, Category, ExtraOption, MediaItem, Order, ProductVariant, Coupon } from "../types";
+import { adminFetch } from "../utils/adminApi";
 
 interface AdminDashboardProps {
   orders: Order[];
@@ -111,12 +112,12 @@ export default function AdminDashboard({
     setIsLoading(true);
     try {
       const [menuRes, catRes, extRes, medRes, coupRes, settingsRes] = await Promise.all([
-        fetch("/api/menu"),
-        fetch("/api/categories"),
-        fetch("/api/extras"),
-        fetch("/api/media"),
-        fetch("/api/coupons"),
-        fetch("/api/settings").catch(() => null)
+        adminFetch("/api/menu"),
+        adminFetch("/api/categories"),
+        adminFetch("/api/extras"),
+        adminFetch("/api/media"),
+        adminFetch("/api/coupons"),
+        adminFetch("/api/settings").catch(() => null)
       ]);
 
       const menuData = await menuRes.json();
@@ -191,7 +192,7 @@ export default function AdminDashboard({
 
     onPlaySound("fire");
     try {
-      const res = await fetch("/api/menu", {
+      const res = await adminFetch("/api/menu", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(editingItem)
@@ -211,7 +212,7 @@ export default function AdminDashboard({
     if (!confirm("هل أنت متأكد من حذف هذه الوجبة نهائياً من سجلات الغول؟")) return;
     onPlaySound("skull");
     try {
-      const res = await fetch("/api/menu/delete", {
+      const res = await adminFetch("/api/menu/delete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id })
@@ -228,7 +229,7 @@ export default function AdminDashboard({
   const handleDuplicateItem = async (id: string) => {
     onPlaySound("ember");
     try {
-      const res = await fetch("/api/menu/duplicate", {
+      const res = await adminFetch("/api/menu/duplicate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id })
@@ -246,7 +247,7 @@ export default function AdminDashboard({
     onPlaySound("click");
     const updated = { ...item, isArchived: !item.isArchived };
     try {
-      const res = await fetch("/api/menu", {
+      const res = await adminFetch("/api/menu", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(updated)
@@ -265,7 +266,7 @@ export default function AdminDashboard({
     if (!editingCategory) return;
     onPlaySound("fire");
     try {
-      const res = await fetch("/api/categories", {
+      const res = await adminFetch("/api/categories", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(editingCategory)
@@ -289,7 +290,7 @@ export default function AdminDashboard({
     if (!confirm("هل أنت متأكد من حذف هذا القسم؟ لن يتم حذف المنتجات التابعة له ولكنها ستفقد تصنيفها.")) return;
     onPlaySound("skull");
     try {
-      const res = await fetch("/api/categories/delete", {
+      const res = await adminFetch("/api/categories/delete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id })
@@ -308,7 +309,7 @@ export default function AdminDashboard({
     if (!editingExtra) return;
     onPlaySound("fire");
     try {
-      const res = await fetch("/api/extras", {
+      const res = await adminFetch("/api/extras", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(editingExtra)
@@ -328,7 +329,7 @@ export default function AdminDashboard({
     if (!confirm("هل أنت متأكد من حذف هذه الإضافة؟")) return;
     onPlaySound("skull");
     try {
-      const res = await fetch("/api/extras/delete", {
+      const res = await adminFetch("/api/extras/delete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id })
@@ -347,7 +348,7 @@ export default function AdminDashboard({
     if (!editingCoupon) return;
     onPlaySound("fire");
     try {
-      const res = await fetch("/api/coupons", {
+      const res = await adminFetch("/api/coupons", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(editingCoupon)
@@ -367,7 +368,7 @@ export default function AdminDashboard({
     if (!confirm("هل أنت متأكد من حذف كود الخصم هذا نهائياً؟")) return;
     onPlaySound("skull");
     try {
-      const res = await fetch("/api/coupons/delete", {
+      const res = await adminFetch("/api/coupons/delete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ code })
@@ -387,7 +388,7 @@ export default function AdminDashboard({
     setIsSavingSettings(true);
     setSettingsFeedback(null);
     try {
-      const res = await fetch("/api/settings", {
+      const res = await adminFetch("/api/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ googleAppsScriptUrl })
@@ -415,7 +416,7 @@ export default function AdminDashboard({
       onPlaySound("ember");
       const base64Url = reader.result as string;
       try {
-        const res = await fetch("/api/media/upload", {
+        const res = await adminFetch("/api/media/upload", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -439,7 +440,7 @@ export default function AdminDashboard({
     if (!confirm("هل أنت متأكد من حذف هذه الصورة من مكتبة الوسائط؟")) return;
     onPlaySound("skull");
     try {
-      const res = await fetch("/api/media/delete", {
+      const res = await adminFetch("/api/media/delete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id })
@@ -483,7 +484,7 @@ export default function AdminDashboard({
     onPlaySound("click");
     const updated = { ...item, availability: status };
     try {
-      const res = await fetch("/api/menu", {
+      const res = await adminFetch("/api/menu", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(updated)
