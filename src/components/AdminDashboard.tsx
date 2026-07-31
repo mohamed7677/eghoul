@@ -36,6 +36,7 @@ import {
 } from "lucide-react";
 
 import { MenuItem, Category, ExtraOption, MediaItem, Order, ProductVariant, Coupon } from "../types";
+import { computeDashboardStats } from "../utils/stats";
 
 interface AdminDashboardProps {
   orders: Order[];
@@ -157,31 +158,7 @@ export default function AdminDashboard({
   }, [orders]);
 
   const calculateStats = (menu: MenuItem[], cats: Category[], ext: ExtraOption[]) => {
-    // Orders-based stats
-    const totalRev = orders.reduce((sum, o) => (o.status === "Delivered" ? sum + o.totalPrice : sum), 0);
-    const completedOrders = orders.filter(o => o.status === "Delivered").length;
-    
-    // Today's date check (UTC-based or Local comparison depending on timestamps)
-    const todayStr = new Date().toISOString().split("T")[0];
-    const todayOrders = orders.filter(o => o.timestamp.startsWith(todayStr));
-    const todayOrdersCount = todayOrders.length;
-
-    const activeDiscounts = menu.filter(m => m.discount && m.discount.isActive).length;
-    const available = menu.filter(m => m.availability === "in-stock" && !m.isArchived).length;
-    const outOfStock = menu.filter(m => m.availability === "out-of-stock" && !m.isArchived).length;
-    const lowStock = menu.filter(m => m.availability === "low-stock" && !m.isArchived).length;
-    const uniqueCategories = cats.length;
-
-    setStats({
-      totalRevenue: Math.round(totalRev),
-      totalOrdersCount: orders.length,
-      activeDiscountsCount: activeDiscounts,
-      availableProductsCount: available,
-      outOfStockCount: outOfStock,
-      categoriesCount: uniqueCategories,
-      todayOrdersCount,
-      lowStockCount: lowStock
-    });
+    setStats(computeDashboardStats(orders, menu, cats));
   };
 
   // ── SAVE MENU ITEM ──

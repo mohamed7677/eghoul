@@ -26,6 +26,15 @@ import { motion, AnimatePresence } from "motion/react";
 import { MENU_ITEMS, EXTRA_OPTIONS, DEFAULT_CATEGORIES } from "../data";
 import { MenuItem, ExtraOption, CartItem, Order, Category, ProductVariant } from "../types";
 import { audioSynth } from "../utils/audio";
+import {
+  buildCartItemId,
+  calculateDineInFee,
+  calculateDiscountAmount,
+  calculateItemPrice,
+  calculateSubtotal,
+  calculateTotalPrice,
+  changeCartItemQuantity
+} from "../utils/pricing";
 import WolfLogo from "./WolfLogo";
 import HorrorSmokeOverlay from "./HorrorSmokeOverlay";
 import HorrorCountdownTimer from "./HorrorCountdownTimer";
@@ -85,19 +94,6 @@ export default function ClientStore({
   // Dynamic Size/Variant selection states
   const [selectedVariants, setSelectedVariants] = useState<Record<string, ProductVariant>>({});
   const [activeVariant, setActiveVariant] = useState<ProductVariant | null>(null);
-
-  // Price & Discount calculation helper
-  const calculateItemPrice = (item: MenuItem, variant: ProductVariant | null) => {
-    const basePrice = variant ? variant.price : item.price;
-    const hasDiscount = item.discount && item.discount.isActive;
-    if (!hasDiscount) return basePrice;
-    
-    if (item.discount!.type === "percentage") {
-      return basePrice * (1 - item.discount!.value / 100);
-    } else {
-      return Math.max(0, basePrice - item.discount!.value);
-    }
-  };
 
   // Cosmic Horror Quiz Setup
   const quizQuestions = [
@@ -327,8 +323,13 @@ export default function ClientStore({
       audioSynth.playSizzle();
     }
 
-    const variantId = activeVariant ? activeVariant.id : "standard";
-    const uniqueId = `${customizingItem.id}-${variantId}-${bunType}-${temperature}-${itemComments.replace(/\s+/g, "-")}`;
+    const uniqueId = buildCartItemId(
+      customizingItem.id,
+      activeVariant ? activeVariant.id : null,
+      bunType,
+      temperature,
+      itemComments
+    );
     
     // Check if identical item already in cart
     const existingIndex = cart.findIndex(item => item.id === uniqueId);
@@ -377,8 +378,12 @@ export default function ClientStore({
     }
 
     const currentVariant = selectedVariants[item.id] || (item.variants && item.variants.length > 0 ? item.variants[0] : null);
-    const variantId = currentVariant ? currentVariant.id : "standard";
-    const uniqueId = `${item.id}-${variantId}-obsidian-well-done-`;
+    const uniqueId = buildCartItemId(
+      item.id,
+      currentVariant ? currentVariant.id : null,
+      "obsidian",
+      "well-done"
+    );
     const existingIndex = cart.findIndex(cartItem => cartItem.id === uniqueId);
     
     if (existingIndex > -1) {
@@ -409,17 +414,11 @@ export default function ClientStore({
 
   // Quantity updates
   const updateQuantity = (id: string, change: number) => {
-    const itemIndex = cart.findIndex(item => item.id === id);
-    if (itemIndex === -1) return;
+    const { cart: updatedCart, removed } = changeCartItemQuantity(cart, id, change);
+    if (updatedCart === cart) return;
 
-    const updatedCart = [...cart];
-    const newQty = updatedCart[itemIndex].quantity + change;
-    
-    if (newQty <= 0) {
-      updatedCart.splice(itemIndex, 1);
+    if (removed) {
       showToast("تمت إزالة الوجبة من سلتك.", "info");
-    } else {
-      updatedCart[itemIndex].quantity = newQty;
     }
     setCart(updatedCart);
     if (soundOn) {
@@ -440,23 +439,12 @@ export default function ClientStore({
   };
 
   // Subtotal of cart items
-  const getSubtotal = () => {
-    return cart.reduce((sum, item) => sum + (item.price * item.quantity), 0);
-  };
+  const getSubtotal = () => calculateSubtotal(cart);
 
-  // Pricing helper
-  const getDineInFee = () => {
-    return dineInType === "delivery" ? 40.00 : 0; // 40 ج.م توصيل فرسان الغول
-  };
+  // 40 ج.م توصيل فرسان الغول
+  const getDineInFee = () => calculateDineInFee(dineInType);
 
-  const getDiscountAmount = () => {
-    if (!appliedCoupon) return 0;
-    if (appliedCoupon.type === "percentage") {
-      return (getSubtotal() * appliedCoupon.value) / 100;
-    } else {
-      return Math.min(appliedCoupon.value, getSubtotal());
-    }
-  };
+  const getDiscountAmount = () => calculateDiscountAmount(appliedCoupon, getSubtotal());
 
   const handleValidateCoupon = async () => {
     if (!couponCode.trim()) {
@@ -498,9 +486,7 @@ export default function ClientStore({
     showToast("تم إزالة تعويذة كود الخصم.", "info");
   };
 
-  const getTotalPrice = () => {
-    return Math.max(0, getSubtotal() - getDiscountAmount() + getDineInFee());
-  };
+  const getTotalPrice = () => calculateTotalPrice(cart, appliedCoupon, dineInType);
 
   // Handle Apps Script URL Config Save
   const handleSaveSettings = async (e: React.FormEvent) => {
